@@ -141,7 +141,9 @@ function normVolume(v) {
     title: v.title || v.name || ("Volume " + (v.number || "")),
     slug: v.slug || "",
     subtitle: v.subtitle || "",
-    count: v.count != null ? v.count : (v.entry_count != null ? v.entry_count : v.total)
+    count: v.count != null ? v.count : (v.entry_count != null ? v.entry_count : v.total),
+    built: v.built_count != null ? v.built_count : null,
+    catalog: v.catalog_count != null ? v.catalog_count : null
   };
 }
 function normEntry(raw) {
@@ -310,7 +312,7 @@ function errorBox(title, err, retryHash) {
 function entryCard(raw, opts) {
   opts = opts || {};
   var e = normEntry(raw);
-  var card = el("article", "card" + (opts.clampSummary ? " card-clamp" : ""));
+  var card = el("article", "card" + (opts.clampSummary ? " card-clamp" : "") + (opts.oneLine ? " card-oneline" : ""));
   var h = el("h3");
   var a = el("a", null, e.name);
   a.href = "#/entry/" + escId(e.id);
@@ -318,6 +320,11 @@ function entryCard(raw, opts) {
   h.appendChild(a); card.appendChild(h);
   var meta = el("div", "meta-row");
   if (!opts.hideVolume && e.volume_number != null) meta.appendChild(el("span", null, "Volume " + e.volume_number + (e.volume_title ? ": " + e.volume_title : "")));
+  /* G3: exact status wording on every card. The safety badge beside it is
+     a plain span, decoration on the card's one target (S9), never a
+     separate tap target of its own. */
+  if (e.status === "built") meta.appendChild(el("span", "pill pill-built pill-small", "Full entry"));
+  else if (e.status === "catalog") meta.appendChild(el("span", "pill pill-catalog pill-small", "Catalog entry"));
   if (e.category) meta.appendChild(el("span", null, e.category));
   if (e.latin_name) { var li = el("span", null, e.latin_name); li.style.fontStyle = "italic"; meta.appendChild(li); }
   var badge = safetyBadge(e.safety_level);
@@ -326,7 +333,7 @@ function entryCard(raw, opts) {
   if (e.summary) card.appendChild(el("p", "summary", e.summary));
   var pairs = corrPairs(e, 3);
   if (pairs.length) {
-    var row = el("p");
+    var row = el("p", "chip-row");
     pairs.forEach(function (p) { row.appendChild(corrLink(p)); row.appendChild(document.createTextNode(" ")); });
     card.appendChild(row);
   }
@@ -386,6 +393,23 @@ function edgeVerb(type, dir) {
   if (v) return dir === "in" ? v[1] : v[0];
   return titleCase(type || "see_also");
 }
+/* Fixed group order for connection lists, shared by the entry page
+   and the connections map so the two groupings can never drift apart:
+   Ruled by, Corresponds to, Used in, Ingredient of, Pairs with,
+   Governed by, then the remaining types. */
+function connGroupRank(type, dir) {
+  if (type === "governs" && dir === "in") return 0;   /* Ruled by */
+  if (type === "corresponds_to") return 1;
+  if (type === "used_in") return 2;
+  if (type === "ingredient_of") return 3;
+  if (type === "pairs_with") return 4;
+  if (type === "serves_intention") return 5;
+  if (type === "timed_by") return 6;
+  if (type === "part_of") return 7;
+  if (type === "governs") return 8;                   /* Governs */
+  if (type === "see_also") return 9;
+  return 10;
+}
 
 /* ---------- session trail: where you have wandered ---------- */
 var TRAIL_KEY = "bos-trail";
@@ -434,7 +458,7 @@ function closePreview() {
   document.getElementById("previewBody").innerHTML = "";
   if (previewReturnFocus && previewReturnFocus.focus) previewReturnFocus.focus();
 }
-function openPreview(id, fromEl) {
+function openPreview(id, fromEl, opts) {
   previewReturnFocus = fromEl || document.activeElement;
   var pc = document.getElementById("previewCard");
   var body = document.getElementById("previewBody");
@@ -457,6 +481,25 @@ function openPreview(id, fromEl) {
       var row = el("p");
       pairs.forEach(function (p) { row.appendChild(corrLink(p)); row.appendChild(document.createTextNode(" ")); });
       body.appendChild(row);
+    }
+    if (opts && opts.cmap) {
+      /* Connections map variant (Addendum 2 A3): the sheet carries
+         two labelled actions. Centre on this re-seeds the map on the
+         previewed entry; Open entry navigates to its page. */
+      var actions = el("div", "preview-actions");
+      var centre = el("button", "btn", "Centre on this");
+      centre.type = "button";
+      centre.addEventListener("click", function () {
+        closePreview();
+        location.hash = "#/atlas/" + escId(e.id);
+      });
+      actions.appendChild(centre);
+      var openC = el("a", "btn btn-primary", "Open entry");
+      openC.href = "#/entry/" + escId(e.id);
+      openC.addEventListener("click", closePreview);
+      actions.appendChild(openC);
+      body.appendChild(actions);
+      return;
     }
     var open = el("a", "btn btn-primary", "Open this entry");
     open.href = "#/entry/" + escId(e.id);
@@ -560,9 +603,11 @@ function openImageViewer(list, startIndex, opener) {
 /* ---------- views: home ---------- */
 function viewHome() {
   var root = el("div");
-  root.appendChild(el("h1", null, "The Ultimate Book of Shadows"));
-  var intro = el("p", "lead-summary measure", "Four doors into the same book. Browse it in order, start from what you need, start from what you have, or search the whole text.");
-  root.appendChild(intro);
+  /* T-9 (Homepage Feel Audit): the first screenful holds exactly the
+     Today card, the search hero, and the top edge of the first door.
+     The masthead is one compact line so nothing competes with them. */
+  root.appendChild(el("h1", "home-title", "The Ultimate Book of Shadows"));
+  root.appendChild(el("p", "home-subtitle", "Browse it in order, start from what you need, or start from what you have."));
 
   var today = el("section"); today.setAttribute("aria-label", "Today");
   var strip = el("div", "today-strip framed"); strip.appendChild(el("span", null, "Loading today..."));
@@ -595,6 +640,27 @@ function viewHome() {
     });
     if (!bits.length) strip.appendChild(el("span", null, "Today: nothing special marked. A good day for reading."));
   });
+
+  /* Search hero: one row, input and gold button, straight to the
+     Search view with the words in the URL. */
+  var hero = el("form", "search-hero"); hero.setAttribute("role", "search");
+  var heroField = el("div", "hero-field");
+  var heroInput = el("input"); heroInput.type = "search"; heroInput.name = "q";
+  heroInput.placeholder = "Search the book..."; heroInput.setAttribute("aria-label", "Search the book");
+  heroInput.setAttribute("aria-autocomplete", "list"); heroInput.setAttribute("aria-expanded", "false"); heroInput.setAttribute("aria-controls", "heroSuggest");
+  heroField.appendChild(heroInput);
+  var heroSuggest = el("div", "suggest"); heroSuggest.id = "heroSuggest"; heroSuggest.hidden = true;
+  heroField.appendChild(heroSuggest);
+  hero.appendChild(heroField);
+  attachAutocomplete(heroInput, heroSuggest);
+  var heroGo = el("button", "btn btn-primary glow-action", "Search"); heroGo.type = "submit";
+  hero.appendChild(heroGo);
+  hero.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var v = heroInput.value.trim();
+    location.hash = v ? "#/search?q=" + encodeURIComponent(v) : "#/search";
+  });
+  root.appendChild(hero);
 
   var doors = el("div", "doors");
   [
@@ -676,7 +742,10 @@ function fillVolumeList(list) {
       a.appendChild(el("span", "v-num", "Volume " + v.number));
       a.appendChild(el("span", "v-title", v.title));
       if (v.subtitle) a.appendChild(el("span", null, v.subtitle));
-      if (v.count != null) a.appendChild(el("span", "v-count", v.count + " entries"));
+      /* G2: counts count what the label says. Built and catalog are two
+         labelled numbers, never one mixed total. */
+      if (v.built != null && v.catalog != null) a.appendChild(el("span", "v-count", v.built + " built \u00B7 " + v.catalog + " in catalog"));
+      else if (v.count != null) a.appendChild(el("span", "v-count", v.count + " entries"));
       li.appendChild(a); list.appendChild(li);
     });
     if (!vols.length) list.appendChild(el("li", null, "No volumes returned yet."));
@@ -1349,7 +1418,7 @@ function renderEntry(root, e, params, restoreY) {
   connSec.id = "entry-connections";
   connSec.appendChild(el("h2", null, "Connections"));
   if (totalEdges > 0) {
-    var atlasLink = el("a", "btn btn-small", "Open the local map for this entry");
+    var atlasLink = el("a", "btn btn-small", "View as map");
     atlasLink.href = "#/atlas/" + escId(e.id);
     atlasLink.setAttribute("data-nav-row", "");
     connSec.appendChild(atlasLink);
@@ -1364,28 +1433,13 @@ function renderEntry(root, e, params, restoreY) {
   e.edges_in.forEach(function (x) { if (x.status !== "duplicate") connGroupFor(x.type, "in").items.push(x); });
   var connList = Object.keys(connGroups).map(function (k) { return connGroups[k]; })
     .filter(function (g) { return g.items.length; });
-  function connRank(g) {
-    if (g.type === "governs" && g.dir === "in") return 0;   /* Ruled by */
-    if (g.type === "corresponds_to") return 1;
-    if (g.type === "used_in") return 2;
-    if (g.type === "ingredient_of") return 3;
-    if (g.type === "pairs_with") return 4;
-    if (g.type === "serves_intention") return 5;
-    if (g.type === "timed_by") return 6;
-    if (g.type === "part_of") return 7;
-    if (g.type === "governs") return 8;                      /* Governs */
-    if (g.type === "see_also") return 9;
-    return 10;
-  }
+  function connRank(g) { return connGroupRank(g.type, g.dir); }
   if (!connList.length) {
-    /* G6: one honest line plus one next action. */
-    connSec.appendChild(el("p", "empty-note", "No connections recorded for this entry yet."));
-    if (e.volume_number != null) {
-      var browseBtn = el("a", "btn btn-small", "Browse Volume " + e.volume_number);
-      browseBtn.href = "#/volume/" + e.volume_number;
-      browseBtn.setAttribute("data-nav-row", "");
-      connSec.appendChild(browseBtn);
-    }
+    /* Addendum 2 A7 wins over the general G6 empty-state pattern for
+       this case: an entry with zero connections shows this one line
+       and no action button, and the View as map button above is
+       absent too (it only renders when totalEdges > 0). */
+    connSec.appendChild(el("p", "empty-note", "No connections recorded yet."));
   }
   connList.sort(function (a, b) {
     var d = connRank(a) - connRank(b);
@@ -1776,171 +1830,612 @@ function loadCollectionPicker(box, entryId, onError) {
 }
 
 /* ---------- views: search ---------- */
+/* Search, rebuilt to Nuance Addendum 3. The frozen /api/search payload
+   (entrySummary) carries no per-entry correspondences, intentions,
+   degree, rank, or timestamps, so three addendum asks are approximated
+   honestly and noted in the phase report: filter option counts are the
+   global facet counts (the primary "Show N results" count IS live and
+   filter-accurate, from a limit=1 totals fetch); Most connected is the
+   server's own connected sort; Recently added is not offered, because
+   the payload carries no recency field to sort by. */
 var FACET_DEFS = [
   { key: "volume", label: "Volume" }, { key: "intention", label: "Intention" },
   { key: "element", label: "Element" }, { key: "planet", label: "Planet" }, { key: "safety", label: "Safety level" }
 ];
-function viewSearch(params) {
+var SEARCH_SORTS = [
+  ["relevance", "Best match"], ["az", "A to Z"], ["volume", "Volume order"], ["connected", "Most connected"]
+];
+/* Result families (S1). The corpus has no entry-type field: category
+   holds intentions (Vol XVI) and form types (Vol XVII), never a type,
+   so family derives from the volume, which IS the book's type system.
+   Vol V (Natural World) lands in Other unless a future type field says
+   otherwise; Vol VII timing joins Festivals & Timing; Vol XVIII spirits
+   join Deities & Spirits; Vols I, XIV, XV are Foundations & Craft. */
+var FAMILY_ORDER = ["Workings", "Formulas", "Plants", "Crystals & Minerals", "Deities & Spirits", "Animals", "Colors", "Symbols", "Divination", "Festivals & Timing", "Places", "Foundations & Craft", "Dreams", "Other"];
+var FAMILY_BY_VOLUME = {
+  1: "Foundations & Craft", 2: "Deities & Spirits", 3: "Plants", 4: "Crystals & Minerals",
+  5: "Other", 6: "Colors", 7: "Festivals & Timing", 8: "Places", 9: "Animals",
+  10: "Dreams", 11: "Festivals & Timing", 12: "Symbols", 13: "Divination",
+  14: "Foundations & Craft", 15: "Foundations & Craft", 16: "Workings",
+  17: "Formulas", 18: "Deities & Spirits"
+};
+function familyOf(e) { return FAMILY_BY_VOLUME[e.volume_number] || "Other"; }
+
+/* Recent searches (S8): this device only, newest first, at most 5. */
+var RECENT_KEY = "bos-recent-searches";
+function recentSearches() {
+  try {
+    var a = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(a) ? a.filter(function (x) { return typeof x === "string" && x; }).slice(0, 5) : [];
+  } catch (e) { return []; }
+}
+function pushRecentSearch(q) {
+  q = String(q || "").trim();
+  if (!q) return;
+  try {
+    var a = recentSearches().filter(function (x) { return x.toLowerCase() !== q.toLowerCase(); });
+    a.unshift(q);
+    localStorage.setItem(RECENT_KEY, JSON.stringify(a.slice(0, 5)));
+  } catch (e) { /* private mode: history is a nicety */ }
+}
+function dropRecentSearch(q) {
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(recentSearches().filter(function (x) { return x !== q; }))); } catch (e) {}
+}
+
+/* Family expansion states persist per query within the session and
+   reset on a new query (S8). */
+var searchGroupState = { key: "", expanded: {} };
+function groupStateFor(key) {
+  if (searchGroupState.key !== key) searchGroupState = { key: key, expanded: {} };
+  return searchGroupState.expanded;
+}
+
+/* Filter sheet group open states: first two groups open by default,
+   remembered within the session (S4). */
+function filterGroupStates() {
+  var d = {};
+  FACET_DEFS.forEach(function (f, i) { d[f.key] = i < 2; });
+  try {
+    var saved = JSON.parse(sessionStorage.getItem("bos-filter-groups") || "null");
+    if (saved && typeof saved === "object") FACET_DEFS.forEach(function (f) { if (typeof saved[f.key] === "boolean") d[f.key] = saved[f.key]; });
+  } catch (e) {}
+  return d;
+}
+function saveFilterGroupStates(s) {
+  try { sessionStorage.setItem("bos-filter-groups", JSON.stringify(s)); } catch (e) {}
+}
+
+function facetDisplayValue(key, value, volTitles) {
+  if (key === "volume") {
+    var n = parseInt(value, 10);
+    var t = volTitles && volTitles[n];
+    return t ? toRoman(n) + " \u00B7 " + t : toRoman(n);
+  }
+  return String(value);
+}
+
+function viewSearch(params, opts) {
+  opts = opts || {};
   var root = el("div");
   root.appendChild(el("h1", null, "Search the book"));
+  var sort = params.get("sort") || "relevance";
+  if (!SEARCH_SORTS.some(function (s) { return s[0] === sort; })) sort = "relevance";
+  var facetKeys = FACET_DEFS.map(function (f) { return f.key; });
+  function facetCount() { return facetKeys.filter(function (k) { return !!params.get(k); }).length; }
+
   var form = el("form", "form-grid"); form.setAttribute("role", "search");
   var qLabel = el("label", "field", "Words, names, or intentions");
-  var q = el("input"); q.type = "search"; q.name = "q"; q.value = params.get("q") || ""; q.placeholder = "Try rosemary, protection, or Venus";
+  var q = el("input"); q.type = "search"; q.name = "q"; q.id = "searchInput"; q.value = params.get("q") || ""; q.placeholder = "Try rosemary, protection, or Venus";
   q.setAttribute("aria-autocomplete", "list"); q.setAttribute("aria-expanded", "false"); q.setAttribute("aria-controls", "searchSuggest");
   qLabel.appendChild(q); form.appendChild(qLabel);
-  var suggest = el("div", "suggest"); suggest.id = "searchSuggest"; suggest.hidden = true; suggest.style.position = "static";
-  form.appendChild(suggest);
+  var suggestWrap = el("div", "search-field-wrap");
+  var suggest = el("div", "suggest"); suggest.id = "searchSuggest"; suggest.hidden = true;
+  suggestWrap.appendChild(suggest);
+  form.appendChild(suggestWrap);
   attachAutocomplete(q, suggest);
-  var filterPanel = el("div", "filter-panel");
-  FACET_DEFS.forEach(function (f) {
-    var lab = el("label", "field", f.label);
-    var sel = el("select"); sel.name = f.key; sel.setAttribute("data-facet", f.key);
-    sel.appendChild(el("option", null, "Any")); sel.options[0].value = "";
-    if (params.get(f.key)) { var o = el("option", null, params.get(f.key)); o.value = params.get(f.key); o.selected = true; sel.appendChild(o); }
-    lab.appendChild(sel); filterPanel.appendChild(lab);
-  });
-  /* Facets live behind a Filters toggle so results start near the top.
-     The panel opens on its own when the URL already carries a filter. */
-  var activeFilters = FACET_DEFS.filter(function (f) { return !!params.get(f.key); }).length;
-  var filtersBtn = el("button", "btn filters-toggle", activeFilters ? "Filters \u00B7 " + activeFilters + " active" : "Filters");
-  filtersBtn.type = "button";
-  filtersBtn.setAttribute("aria-expanded", String(activeFilters > 0));
-  filtersBtn.setAttribute("aria-controls", "facetPanel");
-  filterPanel.id = "facetPanel";
-  filterPanel.hidden = activeFilters === 0;
-  filtersBtn.addEventListener("click", function () {
-    filterPanel.hidden = !filterPanel.hidden;
-    filtersBtn.setAttribute("aria-expanded", String(!filterPanel.hidden));
-  });
-  form.appendChild(filtersBtn);
-  form.appendChild(filterPanel);
-  var sortRow = el("div", "sort-row");
-  var sLab = el("label", "field", "Sort results by");
-  var sSel = el("select"); sSel.name = "sort";
-  [["relevance", "Best match"], ["az", "A to Z"], ["volume", "Volume order"], ["connected", "Most connected"]].forEach(function (s) {
-    var o = el("option", null, s[1]); o.value = s[0]; if ((params.get("sort") || "relevance") === s[0]) o.selected = true; sSel.appendChild(o);
-  });
-  sLab.appendChild(sSel); sortRow.appendChild(sLab);
-  var go = el("button", "btn btn-primary", "Search"); go.type = "submit"; sortRow.appendChild(go);
-  form.appendChild(sortRow);
-  form.addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    var p = new URLSearchParams();
-    var fd = new FormData(form);
-    fd.forEach(function (v, k) { if (v) p.set(k, v); });
-    location.hash = "#/search?" + p.toString();
-  });
-  filterPanel.addEventListener("change", function () { form.requestSubmit(); });
-  sSel.addEventListener("change", function () { form.requestSubmit(); });
-  root.appendChild(form);
 
-  var chips = el("div", "chips"); chips.setAttribute("aria-label", "Filters in use");
-  var active = [];
-  if (params.get("q")) active.push({ key: "q", label: "Search: " + params.get("q") });
-  FACET_DEFS.forEach(function (f) { if (params.get(f.key)) active.push({ key: f.key, label: f.label + ": " + params.get(f.key) }); });
-  active.forEach(function (a) {
-    var chip = el("span", "chip", a.label);
-    var x = el("button", null, "\u00D7"); x.type = "button"; x.setAttribute("aria-label", "Remove filter " + a.label);
-    x.addEventListener("click", function () { var p = new URLSearchParams(params); p.delete(a.key); location.hash = "#/search?" + p.toString(); });
-    chip.appendChild(x); chips.appendChild(chip);
-  });
-  if (active.length) {
-    var clear = el("a", "btn btn-small", "Clear all"); clear.href = "#/search"; chips.appendChild(clear);
-    root.appendChild(chips);
+  /* Recent searches live under the input, only while no query is
+     present (S8). */
+  if (!params.get("q")) {
+    var recents = recentSearches();
+    if (recents.length) {
+      var rBox = el("div", "recent-searches");
+      var rHead = el("div", "recent-head");
+      rHead.appendChild(el("h2", null, "Recent searches"));
+      var rClear = el("button", "btn btn-quiet btn-small", "Clear"); rClear.type = "button";
+      rClear.addEventListener("click", function () {
+        try { localStorage.removeItem(RECENT_KEY); } catch (e) {}
+        rBox.remove();
+      });
+      rHead.appendChild(rClear); rBox.appendChild(rHead);
+      recents.forEach(function (term) {
+        var row = el("div", "recent-row");
+        var a = el("a", "recent-term", term); a.href = "#/search?q=" + encodeURIComponent(term);
+        row.appendChild(a);
+        var x = el("button", "recent-x", "\u00D7"); x.type = "button";
+        x.setAttribute("aria-label", "Remove " + term + " from recent searches");
+        x.addEventListener("click", function () {
+          dropRecentSearch(term);
+          row.remove();
+          if (!rBox.querySelector(".recent-row")) rBox.remove();
+        });
+        row.appendChild(x); rBox.appendChild(row);
+      });
+      form.appendChild(rBox);
+    }
+  } else {
+    pushRecentSearch(params.get("q"));
   }
 
+  /* Controls row: Filters sheet button, sort, submit. */
+  var controls = el("div", "search-controls");
+  var filtersBtn = el("button", "btn", facetCount() ? "Filters \u00B7 " + facetCount() + " active" : "Filters");
+  filtersBtn.type = "button";
+  filtersBtn.setAttribute("aria-haspopup", "dialog");
+  controls.appendChild(filtersBtn);
+  var sLab = el("label", "field sort-field", "Sort results by");
+  var sSel = el("select"); sSel.name = "sort"; sSel.setAttribute("aria-label", "Sort results by");
+  SEARCH_SORTS.forEach(function (s) {
+    var o = el("option", null, s[1]); o.value = s[0]; if (sort === s[0]) o.selected = true; sSel.appendChild(o);
+  });
+  sLab.appendChild(sSel); controls.appendChild(sLab);
+  var go = el("button", "btn btn-primary", "Search"); go.type = "submit"; controls.appendChild(go);
+  form.appendChild(controls);
+  var sortNote = el("p", "sort-note", "Grouping applies to Best match");
+  sortNote.hidden = sort === "relevance";
+  form.appendChild(sortNote);
+  root.appendChild(form);
+
+  function navigate(mutate) {
+    var p = new URLSearchParams(params);
+    mutate(p);
+    var qs = p.toString();
+    location.hash = "#/search" + (qs ? "?" + qs : "");
+  }
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    navigate(function (p) {
+      var v = q.value.trim();
+      if (v) p.set("q", v); else p.delete("q");
+      p.set("sort", sSel.value);
+    });
+  });
+  sSel.addEventListener("change", function () {
+    navigate(function (p) { p.set("sort", sSel.value); });
+  });
+
+  /* Applied filter chips (S5): URL order, "<Facet>: <Value>" labels,
+     a 36px+ remove target inside the 44px chip, Clear all here too. */
+  var volTitles = {};
+  var chips = el("div", "chips"); chips.setAttribute("aria-label", "Filters in use");
+  function renderChips() {
+    chips.innerHTML = "";
+    var any = false;
+    params.forEach(function (value, key) {
+      var def = FACET_DEFS.filter(function (f) { return f.key === key; })[0];
+      if (!def || !value) return;
+      any = true;
+      var chip = el("span", "chip", def.label + ": " + facetDisplayValue(key, value, volTitles));
+      var x = el("button", null, "\u00D7"); x.type = "button";
+      x.setAttribute("aria-label", "Remove filter " + def.label + ": " + facetDisplayValue(key, value, volTitles));
+      x.addEventListener("click", function () { navigate(function (p) { p.delete(key); }); });
+      chip.appendChild(x); chips.appendChild(chip);
+    });
+    if (any) {
+      var clear = el("button", "btn btn-small", "Clear all"); clear.type = "button";
+      clear.addEventListener("click", function () {
+        navigate(function (p) { facetKeys.forEach(function (k) { p.delete(k); }); });
+      });
+      chips.appendChild(clear);
+      chips.hidden = false;
+    } else chips.hidden = true;
+  }
+  renderChips();
+  root.appendChild(chips);
+  getVolumes().then(function (vols) {
+    vols.forEach(function (v) { volTitles[v.number] = v.title; });
+    renderChips();
+  });
+
+  var countLine = el("p", "meta-row search-count");
+  var resultsBox = el("div", "search-results");
   var status = el("p", "loading", "Searching...");
-  var list = el("ul", "card-list");
-  root.appendChild(status); root.appendChild(list);
-  skeletonCardList(3, list);
+  resultsBox.appendChild(status);
+  root.appendChild(countLine); root.appendChild(resultsBox);
+  var skelList = el("ul", "card-list"); resultsBox.appendChild(skelList);
+  skeletonCardList(3, skelList);
   setView(root, "Search");
-  fillFacets(filterPanel, params);
+
+  /* S2: the keyboard rises only when the reader arrived through the
+     Search tab (or the header search button) with no query to run. */
+  var wantFocus = false;
+  try { wantFocus = sessionStorage.getItem("bos-focus-search") === "1"; sessionStorage.removeItem("bos-focus-search"); } catch (e) {}
+  if (wantFocus && !params.get("q")) { try { q.focus({ preventScroll: true }); } catch (e) { q.focus(); } }
+
+  /* ---------- results ---------- */
   var query = new URLSearchParams();
   ["q", "volume", "intention", "element", "planet", "safety", "sort"].forEach(function (k) { if (params.get(k)) query.set(k, params.get(k)); });
+  query.set("limit", "200");
+  var displayTotal = null;
   api("/api/search?" + query.toString()).then(function (data) {
-    var items = asArray(data, ["results", "entries", "items"]);
-    var total = data && data.total != null ? data.total : items.length;
+    var rawItems = asArray(data, ["results", "entries", "items"]);
+    /* DROP rule: duplicate-status entries never render in reader UI,
+       and the frozen search includes them, so they are filtered here
+       and the count line counts what is actually listed (G2). */
+    var items = rawItems.filter(function (e) { return normEntry(e).status !== "duplicate"; });
+    var dropped = rawItems.length - items.length;
+    if (data && data.total != null) {
+      /* Whole set returned: the honest total is the listed count.
+         Larger sets: subtract the duplicates this page carried. */
+      displayTotal = data.total <= rawItems.length ? items.length : Math.max(items.length, data.total - dropped);
+    } else displayTotal = items.length;
     status.remove();
+    renderSearchResults(resultsBox, countLine, data, items, displayTotal, params, sort, volTitles);
+    if (opts.restoreY != null) window.scrollTo(0, opts.restoreY);
+    buildFilterSheet();
+  }).catch(function (err) {
+    resultsBox.innerHTML = "";
+    resultsBox.appendChild(errorBox("Search could not be completed", err, location.hash));
+  });
+  /* ---------- filters sheet (S4) ---------- */
+  var sheetRefs = null;
+  function buildFilterSheet() {
+    if (sheetRefs) return;
+    var backdrop = el("div", "sheet-backdrop"); backdrop.hidden = true;
+    var sheet = el("div", "sheet filter-sheet"); sheet.hidden = true;
+    sheet.setAttribute("role", "dialog"); sheet.setAttribute("aria-modal", "true"); sheet.setAttribute("aria-label", "Filters");
+    sheet.appendChild(el("div", "sheet-handle"));
+    var head = el("div", "sheet-head");
+    head.appendChild(el("h2", null, "Filters"));
+    var clearTop = el("button", "btn btn-quiet", "Clear all"); clearTop.type = "button";
+    head.appendChild(clearTop); sheet.appendChild(head);
+    var groupsBox = el("div"); sheet.appendChild(groupsBox);
+    var foot = el("div", "sheet-foot");
+    var applyBtn = el("button", "btn btn-primary glow-action", "Show " + (displayTotal != null ? displayTotal : 0) + " results");
+    applyBtn.type = "button";
+    foot.appendChild(applyBtn); sheet.appendChild(foot);
+    root.appendChild(backdrop); root.appendChild(sheet);
+
+    var draft = {};
+    facetKeys.forEach(function (k) { draft[k] = params.get(k) || ""; });
+    var groupStates = filterGroupStates();
+    var groupBodies = {};
+    var optionLists = { volume: [], intention: [], element: [], planet: [], safety: [] };
+    var nTimer = null, nSeq = 0;
+
+    function draftParams() {
+      var p = new URLSearchParams();
+      if (params.get("q")) p.set("q", params.get("q"));
+      facetKeys.forEach(function (k) { if (draft[k]) p.set(k, draft[k]); });
+      p.set("limit", "1");
+      return p;
+    }
+    function refreshN() {
+      window.clearTimeout(nTimer);
+      nTimer = window.setTimeout(function () {
+        var mine = ++nSeq;
+        apiSoft("/api/search?" + draftParams().toString()).then(function (d) {
+          if (mine !== nSeq || !d || d.total == null) return;
+          var shown = d.total;
+          /* The totals fetch counts duplicates the list cannot show;
+             with no draft filters it can reuse the listed total. */
+          if (!facetKeys.some(function (k) { return draft[k]; }) && displayTotal != null) shown = displayTotal;
+          applyBtn.textContent = "Show " + shown + " results";
+        });
+      }, 250);
+    }
+    function paintSelections() {
+      Object.keys(groupBodies).forEach(function (key) {
+        groupBodies[key].querySelectorAll(".facet-option").forEach(function (b) {
+          var on = (b.getAttribute("data-value") || "") === (draft[key] || "");
+          b.setAttribute("aria-pressed", String(on));
+          b.classList.toggle("is-selected", on);
+        });
+      });
+    }
+    function buildGroup(def, options) {
+      var wrap = el("div", "filter-group");
+      var headBtn = el("button", "filter-group-head"); headBtn.type = "button";
+      headBtn.appendChild(el("span", null, def.label));
+      var chev = el("span", "group-chev", groupStates[def.key] ? "\u25BE" : "\u25B8");
+      headBtn.appendChild(chev);
+      headBtn.setAttribute("aria-expanded", String(!!groupStates[def.key]));
+      var body = el("div", "filter-group-body");
+      body.hidden = !groupStates[def.key];
+      headBtn.addEventListener("click", function () {
+        groupStates[def.key] = !groupStates[def.key];
+        saveFilterGroupStates(groupStates);
+        body.hidden = !groupStates[def.key];
+        chev.textContent = groupStates[def.key] ? "\u25BE" : "\u25B8";
+        headBtn.setAttribute("aria-expanded", String(groupStates[def.key]));
+      });
+      wrap.appendChild(headBtn); wrap.appendChild(body);
+      groupBodies[def.key] = body;
+      var anyBtn = el("button", "facet-option", "Any"); anyBtn.type = "button";
+      anyBtn.setAttribute("data-value", "");
+      anyBtn.addEventListener("click", function () { draft[def.key] = ""; paintSelections(); refreshN(); });
+      body.appendChild(anyBtn);
+      options.forEach(function (o) {
+        var b = el("button", "facet-option"); b.type = "button";
+        b.setAttribute("data-value", String(o.value));
+        b.appendChild(el("span", "facet-option-name", o.display));
+        if (o.count != null) b.appendChild(el("span", "facet-option-count", String(o.count)));
+        if (o.count === 0) b.disabled = true;
+        b.addEventListener("click", function () { draft[def.key] = String(o.value); paintSelections(); refreshN(); });
+        body.appendChild(b);
+      });
+      if (!options.length) wrap.hidden = true;
+      return wrap;
+    }
+    function renderGroups() {
+      groupsBox.innerHTML = "";
+      groupBodies = {};
+      FACET_DEFS.forEach(function (def) { groupsBox.appendChild(buildGroup(def, optionLists[def.key])); });
+      paintSelections();
+    }
+    renderGroups();
+
+    /* Option sources. Volume counts and facet counts are the global
+       catalog counts from /api/volumes and /api/facets: the frozen
+       search payload carries no per-entry facet fields, so counts
+       "with the other filters applied" cannot be computed client-side
+       (the brief's documented fallback). Safety has no facet feed at
+       all, so its options come from the query's own result pool. */
+    getVolumes().then(function (vols) {
+      optionLists.volume = vols.map(function (v) {
+        return { value: v.number, display: "Volume " + toRoman(v.number) + " \u00B7 " + v.title, count: v.count };
+      });
+      renderGroups();
+    });
+    apiSoft("/api/facets").then(function (f) {
+      if (!f) return;
+      [["intention", f.intentions], ["element", f.elements], ["planet", f.planets]].forEach(function (pair) {
+        optionLists[pair[0]] = asArray(pair[1]).map(function (v) {
+          var name = typeof v === "string" ? v : (v.value || v.name || "");
+          return { value: name, display: name, count: typeof v === "object" && v ? v.count : null };
+        }).filter(function (o) { return o.value; });
+      });
+      renderGroups();
+    });
+    (function () {
+      var qp = new URLSearchParams();
+      if (params.get("q")) qp.set("q", params.get("q"));
+      qp.set("limit", "200");
+      apiSoft("/api/search?" + qp.toString()).then(function (d) {
+        if (!d) return;
+        var seen = {};
+        asArray(d, ["results"]).forEach(function (e) {
+          var lv = normEntry(e).safety_level;
+          if (lv) seen[lv] = (seen[lv] || 0) + 1;
+        });
+        if (draft.safety && !seen[draft.safety]) seen[draft.safety] = 0;
+        optionLists.safety = Object.keys(seen).sort().map(function (lv) {
+          return { value: lv, display: titleCase(lv), count: seen[lv] };
+        });
+        renderGroups();
+      });
+    })();
+
+    clearTop.addEventListener("click", function () {
+      facetKeys.forEach(function (k) { draft[k] = ""; });
+      paintSelections(); refreshN();
+    });
+    applyBtn.addEventListener("click", function () {
+      closeSheet();
+      navigate(function (p) {
+        facetKeys.forEach(function (k) { p.delete(k); });
+        facetKeys.forEach(function (k) { if (draft[k]) p.set(k, draft[k]); });
+      });
+    });
+    function openSheet() {
+      facetKeys.forEach(function (k) { draft[k] = params.get(k) || ""; });
+      paintSelections(); refreshN();
+      backdrop.hidden = false; sheet.hidden = false;
+      filtersBtn.setAttribute("aria-expanded", "true");
+      var first = sheet.querySelector(".filter-group-head");
+      if (first) first.focus();
+    }
+    function closeSheet() {
+      backdrop.hidden = true; sheet.hidden = true;
+      filtersBtn.setAttribute("aria-expanded", "false");
+      filtersBtn.focus();
+    }
+    filtersBtn.addEventListener("click", openSheet);
+    backdrop.addEventListener("click", closeSheet);
+    sheet.addEventListener("keydown", function (ev) { if (ev.key === "Escape") { ev.stopPropagation(); closeSheet(); } });
+    sheetRefs = { open: openSheet, close: closeSheet };
+  }
+}
+
+/* Render the result set: grouped by family under Best match (S1),
+   one flat list for every other sort. */
+function renderSearchResults(box, countLine, data, items, displayTotal, params, sort, volTitles) {
+  box.innerHTML = "";
+  var facetKeys = FACET_DEFS.map(function (f) { return f.key; });
+  var m = facetKeys.filter(function (k) { return !!params.get(k); }).length;
+  countLine.textContent = displayTotal + (displayTotal === 1 ? " result" : " results") + (m ? " \u00B7 " + m + (m === 1 ? " filter" : " filters") + " on" : "");
+  if (!items.length) {
+    var zeroList = el("ul", "card-list");
+    zeroList.appendChild(noResultsItem(data, params));
+    box.appendChild(zeroList);
+    return;
+  }
+  if (sort !== "relevance" || items.length === 1) { box.appendChild(flatResultList(items)); return; }
+  var key = (params.get("q") || "") + "|" + facetKeys.map(function (k) { return params.get(k) || ""; }).join("|");
+  var expanded = groupStateFor(key);
+  var byFamily = {}, famSeen = [];
+  items.forEach(function (e) {
+    var f = familyOf(normEntry(e));
+    if (!byFamily[f]) { byFamily[f] = []; famSeen.push(f); }
+    byFamily[f].push(e);
+  });
+  if (famSeen.length >= 3) {
+    FAMILY_ORDER.forEach(function (f) {
+      if (byFamily[f]) box.appendChild(resultGroup(f, byFamily[f], f, expanded));
+    });
+    return;
+  }
+  var byVol = {}, volSeen = [];
+  items.forEach(function (e) {
+    var n = normEntry(e).volume_number;
+    if (!byVol[n]) { byVol[n] = []; volSeen.push(n); }
+    byVol[n].push(e);
+  });
+  if (volSeen.length >= 2) {
+    volSeen.sort(function (a, b) { return a - b; });
+    volSeen.forEach(function (n) {
+      var label = "Volume " + toRoman(n) + (volTitles && volTitles[n] ? " \u00B7 " + volTitles[n] : "");
+      box.appendChild(resultGroup(label, byVol[n], "Volume " + toRoman(n), expanded));
+    });
+    return;
+  }
+  box.appendChild(flatResultList(items));
+}
+function flatResultList(items) {
+  var list = el("ul", "card-list");
+  items.forEach(function (e) {
+    var li = el("li"); li.appendChild(entryCard(e, { oneLine: true })); list.appendChild(li);
+  });
+  return list;
+}
+/* One collapsible result group (S1 collapse law): 5 or fewer results
+   rest expanded with no toggle; 6 or more show the first 5 with a
+   "Show all N in <Group>" button. The header chevron toggles the same
+   state where a toggle exists. */
+function resultGroup(label, items, toggleName, expanded) {
+  var sec = el("section", "result-group");
+  var head = el("h2", "result-group-head");
+  var hasToggle = items.length > 5;
+  var isOpen = !hasToggle || !!expanded[label];
+  function paint() {
+    var list = sec.querySelector("ul");
     list.innerHTML = "";
-    if (!items.length) { list.appendChild(noResultsItem(data, params)); return; }
-    list.parentNode.insertBefore(el("p", "meta-row", total + (total === 1 ? " result" : " results")), list);
-    items.forEach(function (e) { var li = el("li"); li.appendChild(entryCard(e)); list.appendChild(li); });
-  }).catch(function (err) { list.innerHTML = ""; status.replaceWith(errorBox("Search could not be completed", err, location.hash)); });
+    var shown = isOpen ? items : items.slice(0, 5);
+    shown.forEach(function (e) {
+      var li = el("li"); li.appendChild(entryCard(e, { oneLine: true })); list.appendChild(li);
+    });
+    var btn = sec.querySelector(".group-show-all");
+    if (btn) btn.textContent = isOpen ? "Show fewer" : "Show all " + items.length + " in " + toggleName;
+    var chev = sec.querySelector(".group-chev");
+    if (chev) chev.textContent = isOpen ? "\u25BE" : "\u25B8";
+    var headBtn = sec.querySelector(".group-toggle");
+    if (headBtn) headBtn.setAttribute("aria-expanded", String(isOpen));
+  }
+  function toggle() {
+    isOpen = !isOpen;
+    if (isOpen) expanded[label] = true; else delete expanded[label];
+    paint();
+  }
+  if (hasToggle) {
+    var hb = el("button", "group-toggle"); hb.type = "button";
+    hb.appendChild(el("span", "group-name", label));
+    hb.appendChild(el("span", "count-badge", String(items.length)));
+    hb.appendChild(el("span", "group-chev", "\u25BE"));
+    hb.addEventListener("click", toggle);
+    head.appendChild(hb);
+  } else {
+    head.appendChild(el("span", "group-name", label));
+    head.appendChild(el("span", "count-badge", String(items.length)));
+  }
+  sec.appendChild(head);
+  sec.appendChild(el("ul", "card-list"));
+  if (hasToggle) {
+    var sb = el("button", "btn btn-quiet group-show-all"); sb.type = "button";
+    sb.addEventListener("click", toggle);
+    sec.appendChild(sb);
+  }
+  paint();
+  return sec;
 }
 function noResultsItem(data, params) {
   var li = el("li");
   var box = el("div", "card");
   box.appendChild(el("h2", null, "Nothing matched, but the book is still open"));
   box.appendChild(el("p", null, "Try a shorter word, a folk name, or one of these doors instead. There is always another way in."));
-  var sugg = data && (data.suggestions || data.did_you_mean);
-  if (sugg && sugg.length) {
-    box.appendChild(el("h3", null, "Did you mean"));
-    sugg.forEach(function (s) {
-      var name = typeof s === "string" ? s : (s.name || s.title || "");
-      if (!name) return;
-      var a = el("a", "tag", name);
-      a.href = s.id ? "#/entry/" + escId(s.id) : "#/search?q=" + encodeURIComponent(name);
-      box.appendChild(a); box.appendChild(document.createTextNode(" "));
+  /* The API's zero-result suggestions are {entries, intentions}:
+     nearby entries to open, intentions to follow. */
+  var sugg = data && data.suggestions;
+  var sEntries = sugg ? asArray(sugg.entries) : [];
+  var sIntentions = sugg ? asArray(sugg.intentions) : [];
+  if (sEntries.length) {
+    box.appendChild(el("h3", null, "Nearest entries"));
+    var ul = el("ul", "card-list");
+    sEntries.forEach(function (e) {
+      var li2 = el("li"); li2.appendChild(entryCard(e, { oneLine: true })); ul.appendChild(li2);
     });
+    box.appendChild(ul);
   }
-  var doors = el("p");
-  var i1 = el("a", "btn btn-small", "Browse intentions"); i1.href = "#/intentions";
-  var i2 = el("a", "btn btn-small", "Browse volumes"); i2.href = "#/#volumes";
-  var i3 = el("a", "btn btn-small", "Start from a material"); i3.href = "#/materials";
-  doors.appendChild(i1); doors.appendChild(document.createTextNode(" ")); doors.appendChild(i2); doors.appendChild(document.createTextNode(" ")); doors.appendChild(i3);
+  if (sIntentions.length) {
+    box.appendChild(el("h3", null, "Intentions close to your words"));
+    var row = el("p", "chip-row");
+    sIntentions.forEach(function (s) {
+      var name = typeof s === "string" ? s : (s.intention || s.name || "");
+      if (!name) return;
+      var a = el("a", "tag", name + (s.count != null ? " (" + s.count + ")" : ""));
+      a.href = "#/intention/" + encodeURIComponent(name);
+      row.appendChild(a); row.appendChild(document.createTextNode(" "));
+    });
+    box.appendChild(row);
+  }
+  var doors = el("div", "exit-cards");
+  var i1 = el("a", "btn", "Browse by intention"); i1.href = "#/intentions";
+  var i2 = el("a", "btn", "Browse by volume"); i2.href = "#/browse";
+  doors.appendChild(i1); doors.appendChild(i2);
   box.appendChild(doors);
   li.appendChild(box);
   return li;
 }
-function fillFacets(panel, params) {
-  /* A facet with no real choices yet is pure clutter: hide its group. */
-  function hideEmptyGroups() {
-    panel.querySelectorAll("select[data-facet]").forEach(function (sel) {
-      var hasChoice = Array.prototype.some.call(sel.options, function (o) { return o.value !== ""; });
-      var lab = sel.closest ? sel.closest("label") : null;
-      if (lab) lab.hidden = !hasChoice;
-    });
-  }
-  apiSoft("/api/facets").then(function (f) {
-    if (!f) { hideEmptyGroups(); return; }
-    var map = {
-      volume: f.volumes || f.volume, intention: f.intentions || f.intention,
-      element: f.elements || f.element, planet: f.planets || f.planet, safety: f.safety_levels || f.safety
-    };
-    panel.querySelectorAll("select[data-facet]").forEach(function (sel) {
-      var key = sel.getAttribute("data-facet");
-      var vals = asArray(map[key]);
-      var current = params.get(key) || "";
-      sel.innerHTML = ""; var any = el("option", null, "Any"); any.value = ""; sel.appendChild(any);
-      vals.forEach(function (v) {
-        var name = typeof v === "string" ? v : (v.name || v.title || (v.number != null ? "Volume " + v.number : ""));
-        var value = typeof v === "string" ? v : (v.value || v.number || v.name || "");
-        if (!name) return;
-        var o = el("option", null, String(name) + (v.count != null ? " (" + v.count + ")" : ""));
-        o.value = String(value); if (String(value) === current) o.selected = true;
-        sel.appendChild(o);
-      });
-    });
-    hideEmptyGroups();
-  });
-}
-
 /* ---------- autocomplete (grouped) ---------- */
+/* S3: groups Entries / Intentions / Materials with headings whenever a
+   group has items; at most 6 shown per group (the frozen API caps its
+   groups lower still: 4 entries, 2 intentions, 2 materials). The first
+   suggestion is never auto-selected: arrow keys move the highlight,
+   Enter with no highlight runs the typed query, and tapping outside
+   dismisses the list without touching the input. */
 function attachAutocomplete(input, box) {
-  var timer = null, seq = 0;
+  var timer = null, seq = 0, active = -1;
+  function options() { return Array.prototype.slice.call(box.querySelectorAll("button[role='option']")); }
+  function setActive(i) {
+    var opts = options();
+    active = opts.length ? ((i % opts.length) + opts.length) % opts.length : -1;
+    opts.forEach(function (b, j) { b.setAttribute("aria-selected", String(j === active)); });
+    if (active >= 0) input.setAttribute("aria-activedescendant", opts[active].id);
+    else input.removeAttribute("aria-activedescendant");
+  }
+  function dismiss() {
+    box.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    setActive(-1);
+  }
   input.addEventListener("input", function () {
     var q = input.value.trim();
     window.clearTimeout(timer);
-    if (q.length < 2) { box.hidden = true; box.innerHTML = ""; input.setAttribute("aria-expanded", "false"); return; }
+    if (q.length < 2) { box.innerHTML = ""; dismiss(); return; }
     timer = window.setTimeout(function () {
       var mine = ++seq;
       apiSoft("/api/autocomplete?q=" + encodeURIComponent(q)).then(function (data) {
         if (mine !== seq || !data) return;
+        active = -1;
         renderSuggest(box, data, input);
       });
     }, 180);
   });
-  input.addEventListener("blur", function () { window.setTimeout(function () { box.hidden = true; }, 180); });
+  input.addEventListener("keydown", function (ev) {
+    if (box.hidden) return;
+    if (ev.key === "ArrowDown") { ev.preventDefault(); setActive(active + 1); }
+    else if (ev.key === "ArrowUp") { ev.preventDefault(); setActive(active - 1); }
+    else if (ev.key === "Enter" && active >= 0) {
+      ev.preventDefault();
+      var opts = options();
+      if (opts[active]) opts[active].click();
+    } else if (ev.key === "Escape") { dismiss(); }
+  });
+  input.addEventListener("blur", function () { window.setTimeout(dismiss, 180); });
+  document.addEventListener("pointerdown", function (ev) {
+    if (box.hidden) return;
+    if (ev.target === input || box.contains(ev.target)) return;
+    dismiss();
+  });
 }
 function renderSuggest(box, data, input) {
   box.innerHTML = "";
@@ -1949,19 +2444,23 @@ function renderSuggest(box, data, input) {
     { title: "Intentions", items: asArray(data.intentions, []) },
     { title: "Materials", items: asArray(data.materials, []) }
   ];
-  var any = false;
+  var any = false, n = 0;
+  var baseId = (input && input.id ? input.id : "suggest") + "-opt-";
   groups.forEach(function (g) {
     if (!g.items.length) return;
     any = true;
     box.appendChild(el("h3", null, g.title));
     g.items.slice(0, 6).forEach(function (item) {
       var b = el("button"); b.type = "button"; b.setAttribute("role", "option");
+      b.id = baseId + (n++);
+      b.setAttribute("aria-selected", "false");
       var name = typeof item === "string" ? item : (item.name || item.title || "");
       b.appendChild(el("span", null, name));
       var meta = typeof item === "object" && item ? (item.volume_number != null ? "Volume " + item.volume_number : (item.category || "")) : "";
       if (meta) b.appendChild(el("span", "s-meta", meta));
       b.addEventListener("click", function () {
         box.hidden = true;
+        if (input) input.setAttribute("aria-expanded", "false");
         if (g.title === "Entries" && item.id) location.hash = "#/entry/" + escId(item.id);
         else if (g.title === "Intentions") location.hash = "#/intention/" + encodeURIComponent(name);
         else location.hash = "#/search?q=" + encodeURIComponent(name);
@@ -2044,211 +2543,783 @@ function viewMaterials() {
   });
 }
 
-/* ---------- views: atlas (local graph only) ---------- */
+/* ---------- views: connections map (route stays #/atlas/) ---------- */
+/* Addendum 2 governs this view. The user-facing name is Connections
+   map; the word Atlas survives only in the route and in code. One
+   neighbourhood model feeds both the List and the Map form, so the
+   two forms always hold the same entries (A4 parity). The graph API
+   is frozen: GET /api/entries/:id/graph?depth=1 returns center,
+   nodes (each with degree and hub), edges (source/target), and a
+   ranked overflow list past its 50-node cap. Branch expansion (A3)
+   takes the route the frozen API supports: one depth-1 graph request
+   centred on the branch entry, merged into the model. There is no
+   global depth toggle any more; depth 2 exists only as expanded
+   branches, and branches expand one level past the seed's direct
+   neighbours, mirroring the API's own depth cap. */
+
+var CMAP_QUADRANTS = ["rulers", "correspondences", "uses", "ingredients", "mentioned"];
+var CMAP_QUADRANT_LABEL = {
+  rulers: "Ruled by and governs",
+  correspondences: "Corresponds to",
+  uses: "Used in",
+  ingredients: "Ingredient of",
+  mentioned: "Mentioned in"
+};
+var CMAP_CAP = 50;      /* rendered pills, center and overflow pills included (A2) */
+var CMAP_QUAD_CAP = 12; /* pills per quadrant before its overflow pill (A2) */
+var CMAP_ZOOMS = [0.7, 0.85, 1, 1.2, 1.45];
+var CMAP_FORM_KEY = "bos-cmap-form";    /* last form used, any seed (A1) */
+var CMAP_STATE_KEY = "bos-cmap-states"; /* per-seed session state (A8) */
+
+function cmapGroupKey(type, dir) { return (type || "see_also") + "|" + (dir || "out"); }
+/* Mentioned in is the backlink group: incoming see_also edges, where
+   another entry points back at this one as a cross-reference. It is
+   the one group that starts OFF (A1). In this view its heading reads
+   "Mentioned in"; the grouping itself (partition and order) is
+   exactly the entry page's, via connGroupRank and edgeVerb. */
+function cmapIsMentioned(key) { return key === "see_also|in"; }
+function cmapChipLabel(key) {
+  if (cmapIsMentioned(key)) return "Mentioned in";
+  var p = key.split("|");
+  return edgeVerb(p[0], p[1]);
+}
+function cmapGroupHeading(key) {
+  if (cmapIsMentioned(key)) return "Mentioned in";
+  var p = key.split("|");
+  return edgeVerb(p[0], p[1]) + (p[1] === "in" ? " (links here)" : "");
+}
+/* Quadrants (A2): rulers above, correspondences right, uses below,
+   ingredients left. Mentioned in pills, when that filter is on, sit
+   in a fifth arc in the bottom-left cell (A2 allows a fifth arc or
+   row; bottom-left keeps the four primary quadrants on their
+   compass points). */
+function cmapQuadrantFor(type, dir) {
+  if (type === "governs") return "rulers";
+  if (type === "ingredient_of") return "ingredients";
+  if (type === "used_in") return "uses";
+  if (type === "see_also" && dir === "in") return "mentioned";
+  return "correspondences";
+}
+function cmapQuadrantOfKey(key) {
+  var p = key.split("|");
+  return cmapQuadrantFor(p[0], p[1]);
+}
+function cmapSortKeys(keys) {
+  return keys.slice().sort(function (a, b) {
+    var pa = a.split("|"), pb = b.split("|");
+    var d = connGroupRank(pa[0], pa[1]) - connGroupRank(pb[0], pb[1]);
+    if (d) return d;
+    return a < b ? -1 : 1;
+  });
+}
+
+/* ----- neighbourhood model ----- */
+function cmapNode(raw) {
+  var n = normEntry(raw) || {};
+  return {
+    id: String(n.id || (raw && raw.id) || ""),
+    name: n.name || String((raw && raw.id) || "Entry"),
+    summary: n.summary || "",
+    volume_number: n.volume_number != null ? n.volume_number : null,
+    status: n.status || "",
+    degree: raw && raw.degree != null ? raw.degree : null,
+    hub: !!(raw && raw.hub)
+  };
+}
+function cmapEmptyModel(centerId) {
+  return {
+    centerId: String(centerId),
+    nodes: {}, parent: {}, depth: {}, treeKey: {}, treeContext: {},
+    order: [], edges: [], edgeKeys: {},
+    overflow: [], overflowIds: {}, unlistedOverflow: 0
+  };
+}
+function cmapRegisterNode(m, raw, parentId) {
+  var n = cmapNode(raw);
+  if (!n.id) return null;
+  if (m.nodes[n.id]) {
+    if (raw && raw.degree != null) m.nodes[n.id].degree = raw.degree;
+    if (raw && raw.hub != null) m.nodes[n.id].hub = !!raw.hub;
+    return m.nodes[n.id];
+  }
+  m.nodes[n.id] = n;
+  m.order.push(n.id);
+  if (n.id === m.centerId) {
+    m.depth[n.id] = 0;
+    m.parent[n.id] = null;
+  } else {
+    var pd = parentId != null ? m.depth[String(parentId)] : null;
+    m.depth[n.id] = (pd != null ? pd : 0) + 1;
+    m.parent[n.id] = parentId != null ? String(parentId) : null;
+  }
+  if (m.overflowIds[n.id]) {
+    /* Reached through a branch after all: it leaves the overflow. */
+    delete m.overflowIds[n.id];
+    m.overflow = m.overflow.filter(function (o) { return o.id !== n.id; });
+  }
+  return n;
+}
+function cmapAddEdge(m, source, target, type, context) {
+  var a = String(source), b = String(target);
+  if (a === b || !m.nodes[a] || !m.nodes[b]) return;
+  var ek = a + "|" + b + "|" + type;
+  if (m.edgeKeys[ek]) return;
+  m.edgeKeys[ek] = true;
+  /* The group key reads from the shallower endpoint (the parent
+     side): the edge is "out" when it points away from that side,
+     "in" when it points into it. A tie (a cross edge between two
+     depth-1 nodes) reads from the source side. The child is the
+     deeper endpoint, the neighbour this edge accounts for. */
+  var da = m.depth[a] != null ? m.depth[a] : 99;
+  var db = m.depth[b] != null ? m.depth[b] : 99;
+  m.edges.push({
+    a: a, b: b, type: type, context: context || "",
+    key: cmapGroupKey(type, da <= db ? "out" : "in"),
+    child: da <= db ? b : a
+  });
+}
+function cmapIngest(m, data, parentId, isBase) {
+  parentId = String(parentId);
+  var rawEdges = asArray(data && data.edges, ["edges"]).map(function (ed) {
+    return {
+      source: String(ed.source_entry_id || ed.source_id || ed.source || ""),
+      target: String(ed.target_entry_id || ed.target_id || ed.target || ""),
+      type: ed.relationship_type || ed.type || "see_also",
+      context: ed.context || ""
+    };
+  });
+  if (data && data.center && typeof data.center === "object") cmapRegisterNode(m, data.center, parentId);
+  asArray(data && data.nodes, ["nodes"]).forEach(function (rn) { cmapRegisterNode(m, rn, parentId); });
+  /* Tree links: a new node's tree edge is its direct edge to the node
+     this response is centred on. */
+  rawEdges.forEach(function (e) {
+    var other = e.source === parentId ? e.target : (e.target === parentId ? e.source : null);
+    if (other && m.parent[other] === parentId && !m.treeKey[other]) {
+      m.treeKey[other] = cmapGroupKey(e.type, e.source === parentId ? "out" : "in");
+      m.treeContext[other] = e.context || "";
+    }
+  });
+  Object.keys(m.nodes).forEach(function (nid) {
+    if (nid !== m.centerId && m.parent[nid] === parentId && !m.treeKey[nid]) {
+      m.treeKey[nid] = cmapGroupKey("see_also", "out");
+      m.treeContext[nid] = "";
+    }
+  });
+  rawEdges.forEach(function (e) { cmapAddEdge(m, e.source, e.target, e.type, e.context); });
+  var ov = asArray(data && data.overflow, ["overflow"]);
+  ov.forEach(function (o) {
+    if (!o || o.id == null) return;
+    var oid = String(o.id);
+    if (m.nodes[oid] || m.overflowIds[oid]) return;
+    m.overflowIds[oid] = true;
+    m.overflow.push({ id: oid, name: o.name || oid, degree: o.degree != null ? o.degree : null });
+  });
+  if (isBase && data && data.overflow_count != null) {
+    m.unlistedOverflow = Math.max(0, data.overflow_count - ov.length);
+  }
+}
+
+/* ----- structural pass: grouping and the pill budget ----- */
+function cmapPriority(m, a, b) {
+  var da = m.depth[a] || 0, db = m.depth[b] || 0;
+  if (da !== db) return da - db;
+  var qa = CMAP_QUADRANTS.indexOf(cmapQuadrantOfKey(m.treeKey[a] || "see_also|out"));
+  var qb = CMAP_QUADRANTS.indexOf(cmapQuadrantOfKey(m.treeKey[b] || "see_also|out"));
+  if (qa !== qb) return qa - qb;
+  var ga = m.nodes[a].degree || 0, gb = m.nodes[b].degree || 0;
+  if (ga !== gb) return gb - ga;
+  var na = m.nodes[a].name, nb = m.nodes[b].name;
+  if (na !== nb) return na < nb ? -1 : 1;
+  return a < b ? -1 : 1;
+}
+function cmapStructural(m) {
+  /* Deterministic pass over the full model (filters are a view lens
+     applied afterwards): every neighbour is either grouped under its
+     tree-edge group or sits in the overflow. The pill budget counts
+     the center, one pill per grouped neighbour up to each quadrant's
+     cap, one overflow pill per over-cap quadrant, and the global
+     overflow pill, against CMAP_CAP (A2). Quadrant sizes here are
+     unfiltered, the largest case, so the cap holds in every filter
+     state. Lowest-priority subtrees are cut to the overflow until
+     the budget fits. */
+  var ids = Object.keys(m.nodes).filter(function (nid) { return nid !== m.centerId; });
+  ids.sort(function (a, b) { return cmapPriority(m, a, b); });
+  var grouped = {};
+  var cut = [];
+  var alive = {};
+  alive[m.centerId] = true;
+  ids.forEach(function (nid) {
+    var p = m.parent[nid];
+    if (p !== m.centerId && !alive[p]) { cut.push(nid); return; }
+    alive[nid] = true;
+    grouped[nid] = cmapQuadrantOfKey(m.treeKey[nid] || "see_also|out");
+  });
+  function pillTotal() {
+    var qc = {};
+    Object.keys(grouped).forEach(function (nid) { var q = grouped[nid]; qc[q] = (qc[q] || 0) + 1; });
+    var pills = 1, quadPills = 0;
+    Object.keys(qc).forEach(function (q) {
+      pills += Math.min(CMAP_QUAD_CAP, qc[q]);
+      if (qc[q] > CMAP_QUAD_CAP) quadPills += 1;
+    });
+    var overflowAny = cut.length > 0 || m.overflow.length > 0 || m.unlistedOverflow > 0;
+    return pills + quadPills + (overflowAny ? 1 : 0);
+  }
+  var guard = 0;
+  while (pillTotal() > CMAP_CAP && guard++ < 1000) {
+    var victim = null;
+    for (var i = ids.length - 1; i >= 0; i--) { if (grouped[ids[i]]) { victim = ids[i]; break; } }
+    if (!victim) break;
+    ids.forEach(function (nid) {
+      if (!grouped[nid]) return;
+      var cur = nid, isDesc = false;
+      while (cur && cur !== m.centerId) { if (cur === victim) { isDesc = true; break; } cur = m.parent[cur]; }
+      if (isDesc) { delete grouped[nid]; cut.push(nid); }
+    });
+  }
+  var overflowList = m.overflow.slice();
+  cut.forEach(function (nid) {
+    var n = m.nodes[nid];
+    overflowList.push({ id: nid, name: n.name, degree: n.degree });
+  });
+  overflowList.sort(function (a, b) {
+    var ga = a.degree || 0, gb = b.degree || 0;
+    if (ga !== gb) return gb - ga;
+    return a.name < b.name ? -1 : 1;
+  });
+  return { grouped: grouped, overflow: overflowList, overflowTotal: overflowList.length + m.unlistedOverflow };
+}
+function cmapVisibleIds(m, structural, off) {
+  /* A neighbour shows when its own group is on and every ancestor up
+     to the center shows too. m.order is topological (a parent is
+     always ingested before its children). */
+  var vis = {};
+  m.order.forEach(function (nid) {
+    if (nid === m.centerId || !structural.grouped[nid]) return;
+    var p = m.parent[nid];
+    var parentVis = p === m.centerId || !!vis[p];
+    vis[nid] = parentVis && !off[m.treeKey[nid]];
+  });
+  return vis;
+}
+function cmapGroupCounts(m, structural) {
+  /* Chip counts (A5): edges of each group whose neighbour endpoint
+     is grouped in the current neighbourhood model. Recomputed on
+     every render, so branch expansions update them. */
+  var counts = {};
+  m.edges.forEach(function (e) {
+    if (!structural.grouped[e.child]) return;
+    counts[e.key] = (counts[e.key] || 0) + 1;
+  });
+  return counts;
+}
+
+/* ----- per-seed session state (A8) ----- */
+function cmapLoadStates() {
+  try { return JSON.parse(sessionStorage.getItem(CMAP_STATE_KEY) || "{}") || {}; } catch (e) { return {}; }
+}
+function cmapSaveState(seedId, st) {
+  try {
+    var all = cmapLoadStates();
+    all[seedId] = { form: st.form, off: st.off.slice(), expanded: st.expanded.slice() };
+    sessionStorage.setItem(CMAP_STATE_KEY, JSON.stringify(all));
+  } catch (e) { /* session state is a nicety; never break the view for it */ }
+}
+
 function viewAtlas(id, params) {
+  var seedId = String(id);
   var root = el("div");
-  var bc = el("nav", "breadcrumb"); var back = el("a", null, "Back to the entry"); back.href = "#/entry/" + escId(id); bc.appendChild(back); root.appendChild(bc);
-  root.appendChild(el("h1", null, "Local map"));
-  root.appendChild(el("p", "measure", "Only this entry and its direct neighbors. The whole book is never drawn at once, because at this size that picture stops being readable."));
-  var atlasTrail = trailStrip();
-  if (atlasTrail) root.appendChild(atlasTrail);
-  var depth = params.get("depth") === "2" ? 2 : 1;
-  var typeFilter = params.get("type") || "";
-  var toggle = el("div", "toggle-row");
-  toggle.appendChild(el("span", null, "Depth:"));
-  [1, 2].forEach(function (d) {
-    var a = el("a", "btn btn-small", d + (d === 1 ? " step" : " steps"));
-    a.href = "#/atlas/" + escId(id) + "?depth=" + d + (typeFilter ? "&type=" + encodeURIComponent(typeFilter) : "");
-    a.setAttribute("aria-pressed", String(d === depth));
-    toggle.appendChild(a);
-  });
-  root.appendChild(toggle);
-  var status = el("p", "loading", "Drawing the neighborhood...");
-  var wrap = el("div", "atlas-wrap"); root.appendChild(status); root.appendChild(wrap);
-  setView(root, "Local map");
-  api("/api/entries/" + escId(id) + "/graph?depth=" + depth).then(function (data) {
-    status.remove();
-    var nodes = asArray(data && data.nodes, ["nodes", "neighbors"]);
-    var edges = asArray(data && data.edges, ["edges"]).map(function (ed) {
-      /* The graph API names endpoints source/target; the rest of the
-         client uses source_entry_id/target_entry_id. Normalize once. */
-      return Object.assign({}, ed, {
-        source_entry_id: ed.source_entry_id || ed.source_id || ed.source || "",
-        target_entry_id: ed.target_entry_id || ed.target_id || ed.target || ""
+  var bc = el("nav", "breadcrumb");
+  var back = el("a", null, "Back to the entry");
+  back.href = "#/entry/" + escId(seedId);
+  bc.appendChild(back);
+  root.appendChild(bc);
+  root.appendChild(el("h1", null, "Connections map"));
+  var countLine = el("p", "cmap-count", "");
+  root.appendChild(countLine);
+  root.appendChild(el("p", "measure", "Only this entry and the entries it connects to. The whole book is never drawn at once, because at that size the picture stops being readable."));
+  var trail = trailStrip();
+  if (trail) root.appendChild(trail);
+  var tools = el("div", "cmap-tools");
+  var seg = el("div", "segmented");
+  seg.setAttribute("role", "group");
+  seg.setAttribute("aria-label", "List or map view");
+  var segList = el("button", null, "List"); segList.type = "button";
+  var segMap = el("button", null, "Map"); segMap.type = "button";
+  seg.appendChild(segList); seg.appendChild(segMap);
+  tools.appendChild(seg);
+  var chipsRow = el("div", "cmap-chips");
+  tools.appendChild(chipsRow);
+  root.appendChild(tools);
+  var content = el("div", "cmap-content");
+  var status = el("p", "loading", "Gathering the connections...");
+  content.appendChild(status);
+  root.appendChild(content);
+  setView(root, "Connections map");
+
+  var saved = cmapLoadStates()[seedId] || null;
+  var state = {
+    form: saved ? saved.form : null, /* decided after load when null (A1, A7) */
+    off: saved ? saved.off.slice() : ["see_also|in"], /* A1 defaults */
+    expanded: saved ? saved.expanded.slice() : [],
+    quad: null,     /* transient: list filtered to one quadrant (A2) */
+    hubView: null,  /* transient: a hub's own neighbourhood as a list (A3) */
+    zoom: 2,        /* index into CMAP_ZOOMS; 1 is the middle value */
+    newIds: {}      /* pills added by the latest expansion (A10 fade) */
+  };
+  var baseData = null;
+  var model = null;
+
+  function persistForm() {
+    try { localStorage.setItem(CMAP_FORM_KEY, state.form); } catch (e) {}
+  }
+  function rebuild() {
+    model = cmapEmptyModel(seedId);
+    var centerRaw = (baseData && baseData.center && typeof baseData.center === "object")
+      ? baseData.center : { id: seedId, name: seedId };
+    cmapRegisterNode(model, centerRaw, seedId);
+    cmapIngest(model, baseData, seedId, true);
+    var wanted = state.expanded.slice();
+    state.expanded = [];
+    var chain = Promise.resolve();
+    wanted.forEach(function (bid) {
+      chain = chain.then(function () {
+        var node = model.nodes[bid];
+        if (!node || node.hub) return null;
+        return api("/api/entries/" + escId(bid) + "/graph?depth=1").then(function (bd) {
+          cmapIngest(model, bd, bid, false);
+          state.expanded.push(bid);
+        }).catch(function () { /* that branch stays collapsed */ });
       });
     });
-    var centerRaw = (data && (data.center || data.entry)) || { id: id, name: id };
-    var center = normEntry(centerRaw) || centerRaw;
-    if (typeof center !== "object" || !center.name) {
-      var found = nodes.filter(function (n) { return String(n.id || n.entry_id) === String(id); })[0];
-      if (found) center = normEntry(found) || found;
+    return chain;
+  }
+
+  api("/api/entries/" + escId(seedId) + "/graph?depth=1").then(function (data) {
+    baseData = data;
+    return rebuild();
+  }).then(function () {
+    if (!state.form) {
+      /* A1: the last form used for any seed wins; A7: with 1 to 3
+         neighbours the List is the forced default on a fresh visit,
+         whatever the remembered preference says. A per-seed state
+         restored from this session (A8) outranks both. */
+      var neighbours = Object.keys(model.nodes).length - 1 + model.overflow.length + model.unlistedOverflow;
+      var remembered = null;
+      try { remembered = localStorage.getItem(CMAP_FORM_KEY); } catch (e) {}
+      state.form = neighbours <= 3 ? "list" : (remembered === "map" ? "map" : "list");
     }
-    if (!nodes.length && data && (data.neighbors || data.groups)) {
-      var grouped = data.neighbors || data.groups;
-      Object.keys(grouped).forEach(function (t) { asArray(grouped[t]).forEach(function (n) { nodes.push(n); edges.push({ source_entry_id: id, target_entry_id: n.id || n.entry_id, relationship_type: t, context: n.context || "" }); }); });
-    }
-    if (!nodes.length) { wrap.appendChild(el("p", "empty-note", "No neighbors recorded for this entry yet.")); return; }
-    var byId = {}; byId[center.id || id] = center;
-    nodes.forEach(function (n) { var ne = normEntry(n) || n; byId[ne.id || n.id] = ne; });
-    var types = {};
-    edges.forEach(function (ed) { types[ed.relationship_type || ed.type || "see_also"] = true; });
-    var filterRow = el("div", "toggle-row");
-    filterRow.appendChild(el("span", null, "Show:"));
-    var all = el("a", "btn btn-small", "All connections"); all.href = "#/atlas/" + escId(id) + "?depth=" + depth; all.setAttribute("aria-pressed", String(!typeFilter)); filterRow.appendChild(all);
-    Object.keys(types).sort().forEach(function (t) {
-      var a = el("a", "btn btn-small", titleCase(t));
-      a.href = "#/atlas/" + escId(id) + "?depth=" + depth + "&type=" + encodeURIComponent(t);
-      a.setAttribute("aria-pressed", String(typeFilter === t));
-      filterRow.appendChild(a);
-    });
-    root.insertBefore(filterRow, wrap);
-    var shownEdges = edges.filter(function (ed) { return !typeFilter || (ed.relationship_type || ed.type) === typeFilter; });
-    wrap.appendChild(buildAtlasSvg(center, byId, shownEdges, id));
-    var anyHub = Object.keys(byId).some(function (k) { return byId[k] && byId[k].hub; });
-    if (anyHub) wrap.appendChild(el("p", "claim-note", "Hubs are drawn as chips. A hub has many connections, so it opens as a list on its entry page instead of spreading across the map."));
-    var listWrap = el("div");
-    var groups = {};
-    shownEdges.forEach(function (ed) {
-      var t = ed.relationship_type || ed.type || "see_also";
-      var pointsHere = String(ed.target_entry_id || ed.target_id || "") === String(id);
-      var targetId = pointsHere ? (ed.source_entry_id || ed.source_id) : (ed.target_entry_id || ed.target_id || ed.source_entry_id);
-      var dir = pointsHere ? "in" : "out";
-      var key = t + "|" + dir;
-      if (!groups[key]) groups[key] = { type: t, dir: dir, items: [] };
-      groups[key].items.push({ node: byId[targetId] || { id: targetId, name: targetId }, context: ed.context || "" });
-    });
-    var atlasGroups = Object.keys(groups).map(function (k) { return groups[k]; });
-    atlasGroups.sort(function (a, b) {
-      if (a.type !== b.type) return a.type < b.type ? -1 : 1;
-      if (a.dir === b.dir) return 0;
-      return a.dir === "out" ? -1 : 1;
-    });
-    atlasGroups.forEach(function (grp) {
-      var g = el("div", "conn-group");
-      var heading = edgeVerb(grp.type, grp.dir) + (grp.dir === "in" ? " (links here)" : "");
-      g.appendChild(el("h3", null, heading));
-      var ul = el("ul");
-      grp.items.forEach(function (gx) {
-        var li = el("li");
-        if (gx.node.hub) {
-          var chip = el("a", "hub-chip", (gx.node.name || gx.node.id) + " \u00B7 " + (gx.node.degree != null ? gx.node.degree + " connections" : "many connections"));
-          chip.href = "#/entry/" + escId(gx.node.id);
-          li.appendChild(chip);
-          li.appendChild(el("span", "claim-note", " Hub: opens as a list on its entry page"));
+    render();
+  }).catch(function (err) {
+    status.replaceWith(errorBox("The connections map could not be drawn", err, "#/atlas/" + escId(seedId)));
+  });
+
+  segList.addEventListener("click", function () {
+    if (!model || state.hubView) return;
+    if (state.form !== "list") { state.form = "list"; persistForm(); cmapSaveState(seedId, state); render(); }
+  });
+  segMap.addEventListener("click", function () {
+    if (!model) return;
+    state.hubView = null;
+    if (state.form !== "map") { state.form = "map"; persistForm(); cmapSaveState(seedId, state); }
+    render();
+  });
+
+  function chipFor(key, count, groupKeys) {
+    var chip = el("button", "cmap-chip");
+    chip.type = "button";
+    var isOff = state.off.indexOf(key) >= 0;
+    chip.setAttribute("aria-pressed", String(!isOff));
+    chip.appendChild(el("span", null, cmapChipLabel(key)));
+    chip.appendChild(el("span", "cmap-chip-count", String(count)));
+    chip.addEventListener("click", function () {
+      if (isOff) {
+        state.off = state.off.filter(function (k) { return k !== key; });
+      } else {
+        var remaining = groupKeys.filter(function (k) { return k !== key && state.off.indexOf(k) < 0; });
+        if (!remaining.length) {
+          /* A5: the last ON type cannot be turned off. Everything
+             re-enables except Mentioned in; if Mentioned in is the
+             only group there is, it simply stays on. */
+          var nonMentioned = groupKeys.filter(function (k) { return !cmapIsMentioned(k); });
+          state.off = nonMentioned.length ? groupKeys.filter(function (k) { return cmapIsMentioned(k); }) : [];
+          toast("At least one connection type stays on");
         } else {
-          li.appendChild(entryLinkBtn({ id: gx.node.id, name: gx.node.name || gx.node.id }));
+          state.off.push(key);
         }
-        if (gx.context) li.appendChild(el("p", "conn-context", gx.context));
-        ul.appendChild(li);
-      });
-      g.appendChild(ul); listWrap.appendChild(g);
+      }
+      cmapSaveState(seedId, state);
+      render();
     });
-    /* Overflow: neighbors past the map cap, ranked by the API. */
-    var overflow = asArray(data && data.overflow, ["overflow"]);
-    var overflowCount = data && data.overflow_count != null ? data.overflow_count : overflow.length;
-    if (overflowCount > 0) {
-      var oGroup = el("div", "conn-group");
-      oGroup.appendChild(el("h3", null, "More connections"));
-      oGroup.appendChild(el("p", "claim-note", "This map shows the closest 50 connections. The rest are listed here, most connected first."));
-      var oBtn = el("button", "btn btn-small", "+" + overflowCount + " more");
-      oBtn.type = "button";
-      oBtn.setAttribute("aria-expanded", "false");
-      var oList = el("ul"); oList.hidden = true;
-      overflow.forEach(function (o) {
-        var li = el("li");
-        li.appendChild(entryLinkBtn({ id: o.id, name: o.name || o.id }));
-        if (o.degree != null) li.appendChild(el("span", "claim-note", " " + o.degree + " connections"));
-        oList.appendChild(li);
-      });
-      oBtn.addEventListener("click", function () {
-        var open = oList.hidden;
-        oList.hidden = !open;
-        oBtn.textContent = open ? "Show fewer" : "+" + overflowCount + " more";
-        oBtn.setAttribute("aria-expanded", String(open));
-      });
-      oGroup.appendChild(oBtn);
-      oGroup.appendChild(oList);
-      listWrap.appendChild(oGroup);
+    return chip;
+  }
+
+  function render() {
+    if (!model) return;
+    var structural = cmapStructural(model);
+    var counts = cmapGroupCounts(model, structural);
+    var groupKeys = cmapSortKeys(Object.keys(counts));
+    var center = model.nodes[seedId];
+    var totalNeighbours = Object.keys(model.nodes).length - 1 + model.overflow.length + model.unlistedOverflow;
+    countLine.textContent = (center ? center.name : seedId) + " \u00B7 " + totalNeighbours + " connections";
+    var effForm = state.hubView ? "list" : state.form;
+    segList.setAttribute("aria-pressed", String(effForm === "list"));
+    segMap.setAttribute("aria-pressed", String(effForm === "map"));
+    chipsRow.innerHTML = "";
+    if (!state.hubView) groupKeys.forEach(function (key) { chipsRow.appendChild(chipFor(key, counts[key], groupKeys)); });
+    content.innerHTML = "";
+    if (state.hubView) { renderHubView(); return; }
+    var off = {};
+    state.off.forEach(function (k) { off[k] = true; });
+    var vis = cmapVisibleIds(model, structural, off);
+    if (state.form === "map") renderMap(structural, vis);
+    else renderListInto(content, model, structural, vis, {
+      memPrefix: "cmap:" + seedId, quad: state.quad, overflow: true,
+      modelEmpty: !groupKeys.length && !structural.overflow.length,
+      onClearQuad: function () { state.quad = null; render(); }
+    });
+  }
+
+  /* ----- list form ----- */
+  function renderListInto(container, m, structural, vis, opts) {
+    var groups = {};
+    m.order.forEach(function (nid) {
+      if (nid === m.centerId || !vis[nid]) return;
+      var key = m.treeKey[nid] || "see_also|out";
+      if (opts.quad && cmapQuadrantOfKey(key) !== opts.quad) return;
+      (groups[key] = groups[key] || []).push(nid);
+    });
+    var keys = cmapSortKeys(Object.keys(groups));
+    if (opts.quad) {
+      var notice = el("div", "cmap-notice");
+      notice.appendChild(el("span", null, "Showing the " + CMAP_QUADRANT_LABEL[opts.quad] + " group from the map."));
+      var clear = el("button", "btn btn-small", "Show all groups");
+      clear.type = "button";
+      clear.addEventListener("click", opts.onClearQuad);
+      notice.appendChild(clear);
+      container.appendChild(notice);
     }
-    wrap.appendChild(listWrap);
-  }).catch(function (err) { status.replaceWith(errorBox("The local map could not be drawn", err, "#/atlas/" + escId(id))); });
-}
-function buildAtlasSvg(center, byId, edges, centerId) {
-  var NS = "http://www.w3.org/2000/svg";
-  var svg = document.createElementNS(NS, "svg");
-  svg.setAttribute("viewBox", "0 0 640 480"); svg.setAttribute("class", "atlas-svg");
-  svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "Local connection map for " + (center.name || centerId));
-  var seen = {};
-  var neighbors = [];
-  edges.forEach(function (ed) {
-    var a = String(ed.source_entry_id || ed.source_id || centerId);
-    var b = String(ed.target_entry_id || ed.target_id || "");
-    var other = a === String(centerId) ? b : (b === String(centerId) ? a : b);
-    if (other && !seen[other]) { seen[other] = true; neighbors.push(other); }
-  });
-  var cx = 320, cy = 240;
-  edges.forEach(function (ed) {
-    var a = String(ed.source_entry_id || ed.source_id || centerId);
-    var b = String(ed.target_entry_id || ed.target_id || "");
-    var other = a === String(centerId) ? b : a;
-    var i = neighbors.indexOf(other); if (i < 0) return;
-    var ang = (Math.PI * 2 * i) / Math.max(neighbors.length, 1) - Math.PI / 2;
-    var line = document.createElementNS(NS, "line");
-    line.setAttribute("x1", cx); line.setAttribute("y1", cy);
-    line.setAttribute("x2", cx + 200 * Math.cos(ang)); line.setAttribute("y2", cy + 150 * Math.sin(ang));
-    line.setAttribute("class", "atlas-edge");
-    svg.appendChild(line);
-  });
-  neighbors.forEach(function (nid, i) {
-    var ang = (Math.PI * 2 * i) / Math.max(neighbors.length, 1) - Math.PI / 2;
-    var x = cx + 200 * Math.cos(ang), y = cy + 150 * Math.sin(ang);
-    var node = byId[nid] || { name: nid };
-    var g = document.createElementNS(NS, "g");
-    g.setAttribute("class", "node"); g.setAttribute("tabindex", "0"); g.setAttribute("role", "button");
-    var label = String(node.name || nid); if (label.length > 22) label = label.slice(0, 21) + "...";
+    /* While a quadrant filter is active the list is only that verb
+       group (A2), so the overflow group waits for the unfiltered
+       list. */
+    var showOverflow = opts.overflow && !opts.quad && structural.overflow.length;
+    if (!keys.length && !showOverflow) {
+      var line = opts.quad ? "No connections in this group."
+        : (opts.modelEmpty ? "No connections recorded yet." : "Nothing to show with the current filters.");
+      container.appendChild(el("p", "empty-note", line));
+    }
+    keys.forEach(function (key) { container.appendChild(listGroup(m, key, groups[key], opts)); });
+    if (showOverflow) container.appendChild(overflowGroup(structural, opts));
+  }
+  function listGroup(m, key, ids, opts) {
+    var g = el("div", "conn-group");
+    g.appendChild(el("h3", null, cmapGroupHeading(key)));
+    var ul = el("ul");
+    /* G1 collapse law, remembered per seed and group for the
+       session, exactly as on the entry page. */
+    var memKey = opts.memPrefix + "|" + key;
+    var expanded = !!connExpandMemory[memKey];
+    var dir = key.split("|")[1];
+    ids.forEach(function (nid, idx) {
+      var node = m.nodes[nid];
+      var li = el("li", "conn-row");
+      if (idx >= 6 && !expanded) li.hidden = true;
+      var nameLink = el("a", "entry-link", node.name);
+      nameLink.href = "#/entry/" + escId(nid);
+      nameLink.setAttribute("data-nav-row", "");
+      li.appendChild(nameLink);
+      if (node.status === "catalog") li.appendChild(el("span", "pill pill-catalog pill-small", "Catalog entry"));
+      if (node.hub) li.appendChild(el("span", "claim-note", " \u00B7 " + (node.degree != null ? node.degree : "many") + " connections"));
+      var pv = el("button", "btn btn-small conn-preview", "Preview");
+      pv.type = "button";
+      pv.addEventListener("click", function () { openPreview(nid, pv); });
+      li.appendChild(pv);
+      if (node.summary) li.appendChild(el("p", "conn-context", node.summary));
+      var ctx = m.treeContext[nid] || "";
+      if (!ctx && (m.depth[nid] || 0) > 1 && m.parent[nid] && m.nodes[m.parent[nid]]) {
+        ctx = "Via " + m.nodes[m.parent[nid]].name;
+      }
+      if (ctx) {
+        if (dir === "in" && ctx.length > 140) ctx = ctx.slice(0, 140).replace(/\s+$/, "") + "\u2026";
+        li.appendChild(el("p", "conn-context", ctx));
+      }
+      ul.appendChild(li);
+    });
+    g.appendChild(ul);
+    if (ids.length > 6) {
+      var moreBtn = el("button", "btn btn-small", expanded ? "Show fewer" : "Show all " + ids.length);
+      moreBtn.type = "button";
+      moreBtn.setAttribute("aria-expanded", String(expanded));
+      moreBtn.addEventListener("click", function () {
+        expanded = !expanded;
+        connExpandMemory[memKey] = expanded;
+        ul.querySelectorAll("li").forEach(function (li, i) { li.hidden = !expanded && i >= 6; });
+        moreBtn.textContent = expanded ? "Show fewer" : "Show all " + ids.length;
+        moreBtn.setAttribute("aria-expanded", String(expanded));
+      });
+      g.appendChild(moreBtn);
+    }
+    return g;
+  }
+  function overflowGroup(structural, opts) {
+    var g = el("div", "conn-group");
+    g.id = "cmap-more";
+    g.appendChild(el("h3", null, "More connections"));
+    if (structural.overflowTotal > structural.overflow.length) {
+      g.appendChild(el("p", "claim-note", "The most connected " + structural.overflow.length + " of " + structural.overflowTotal + " are listed here."));
+    }
+    var ul = el("ul");
+    var memKey = opts.memPrefix + "|overflow";
+    var expanded = !!connExpandMemory[memKey];
+    structural.overflow.forEach(function (o, idx) {
+      var li = el("li");
+      if (idx >= 6 && !expanded) li.hidden = true;
+      li.appendChild(entryLinkBtn({ id: o.id, name: o.name || o.id }));
+      if (o.degree != null) li.appendChild(el("span", "claim-note", " " + o.degree + " connections"));
+      ul.appendChild(li);
+    });
+    g.appendChild(ul);
+    if (structural.overflow.length > 6) {
+      var moreBtn = el("button", "btn btn-small", expanded ? "Show fewer" : "Show all " + structural.overflow.length);
+      moreBtn.type = "button";
+      moreBtn.setAttribute("aria-expanded", String(expanded));
+      moreBtn.addEventListener("click", function () {
+        expanded = !expanded;
+        connExpandMemory[memKey] = expanded;
+        ul.querySelectorAll("li").forEach(function (li, i) { li.hidden = !expanded && i >= 6; });
+        moreBtn.textContent = expanded ? "Show fewer" : "Show all " + structural.overflow.length;
+        moreBtn.setAttribute("aria-expanded", String(expanded));
+      });
+      g.appendChild(moreBtn);
+    }
+    return g;
+  }
+
+  /* ----- hub view: a hub's own neighbourhood, as a list (A3) ----- */
+  function openHubView(hubId) {
+    api("/api/entries/" + escId(hubId) + "/graph?depth=1").then(function (hd) {
+      var hm = cmapEmptyModel(hubId);
+      var hc = (hd && hd.center && typeof hd.center === "object") ? hd.center : { id: hubId, name: (model.nodes[hubId] || {}).name || hubId };
+      cmapRegisterNode(hm, hc, hubId);
+      cmapIngest(hm, hd, hubId, true);
+      state.hubView = { id: hubId, model: hm };
+      render();
+    }).catch(function () { toast("That list could not be loaded."); });
+  }
+  function renderHubView() {
+    var hv = state.hubView;
+    var hm = hv.model;
+    var structural = cmapStructural(hm);
+    var hubNode = hm.nodes[hv.id];
+    var head = el("div", "cmap-notice");
+    var backBtn = el("button", "btn btn-small", "Back to " + (model.nodes[seedId] ? model.nodes[seedId].name : "the map"));
+    backBtn.type = "button";
+    backBtn.addEventListener("click", function () { state.hubView = null; render(); });
+    head.appendChild(backBtn);
+    head.appendChild(el("span", null, (hubNode ? hubNode.name : hv.id) + " \u00B7 " + (Object.keys(hm.nodes).length - 1 + hm.overflow.length + hm.unlistedOverflow) + " connections"));
+    content.appendChild(head);
+    var vis = cmapVisibleIds(hm, structural, {});
+    renderListInto(content, hm, structural, vis, {
+      memPrefix: "cmap:hub:" + hv.id, quad: null, overflow: true,
+      modelEmpty: !Object.keys(hm.nodes).length, onClearQuad: function () {}
+    });
+  }
+
+  /* ----- map form ----- */
+  function hiddenCount(nid) {
+    var node = model.nodes[nid];
+    if (!node || node.degree == null) return 0;
+    var incident = 0;
+    model.edges.forEach(function (e) { if (e.a === nid || e.b === nid) incident++; });
+    return Math.max(0, node.degree - incident);
+  }
+  function expandBranch(nid) {
+    api("/api/entries/" + escId(nid) + "/graph?depth=1").then(function (bd) {
+      var before = {};
+      Object.keys(model.nodes).forEach(function (k) { before[k] = true; });
+      cmapIngest(model, bd, nid, false);
+      state.newIds = {};
+      Object.keys(model.nodes).forEach(function (k) { if (!before[k]) state.newIds[k] = true; });
+      if (state.expanded.indexOf(nid) < 0) state.expanded.push(nid);
+      cmapSaveState(seedId, state);
+      render();
+    }).catch(function () { toast("Those connections could not be loaded."); });
+  }
+  function pillIcon(node) {
+    return el("span", "cmap-pill-icon", node.volume_number != null ? toRoman(node.volume_number) : "\u2022");
+  }
+  function pillFor(nid) {
+    var node = model.nodes[nid];
     if (node.hub) {
-      /* Hubs render as chips, not dots: tapping one opens the entry,
-         where its many connections are a readable list. */
-      g.setAttribute("aria-label", "Open " + (node.name || nid) + ", a hub with " + (node.degree != null ? node.degree : "many") + " connections, as a list");
-      var w = Math.max(70, Math.min(160, label.length * 7.5 + 26));
-      var rect = document.createElementNS(NS, "rect");
-      rect.setAttribute("x", x - w / 2); rect.setAttribute("y", y - 19);
-      rect.setAttribute("width", w); rect.setAttribute("height", 38);
-      rect.setAttribute("rx", 19);
-      rect.setAttribute("class", "atlas-hub");
-      var ht = document.createElementNS(NS, "text");
-      ht.setAttribute("x", x); ht.setAttribute("y", y + 4); ht.setAttribute("text-anchor", "middle");
-      ht.setAttribute("font-weight", "700");
-      ht.textContent = label;
-      g.appendChild(rect); g.appendChild(ht);
-      var goHub = function () { location.hash = "#/entry/" + escId(nid); };
-      g.addEventListener("click", goHub);
-      g.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); goHub(); } });
-    } else {
-      g.setAttribute("aria-label", "Preview " + (node.name || nid));
-      var c = document.createElementNS(NS, "circle");
-      c.setAttribute("cx", x); c.setAttribute("cy", y); c.setAttribute("r", "26");
-      c.setAttribute("class", "atlas-node-dot");
-      var t = document.createElementNS(NS, "text");
-      t.setAttribute("x", x); t.setAttribute("y", y + 44); t.setAttribute("text-anchor", "middle");
-      t.textContent = label;
-      g.appendChild(c); g.appendChild(t);
-      g.addEventListener("click", function () { openPreview(nid, null); });
-      g.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openPreview(nid, null); } });
+      /* A3: a hub pill never carries a + badge; its badge is the
+         count itself, and tapping it opens the filtered list of
+         the hub's own neighbours. */
+      var hb = el("button", "cmap-pill cmap-pill-hub" + (state.newIds[nid] ? " cmap-pill-new" : ""));
+      hb.type = "button";
+      hb.setAttribute("aria-label", "Show the connections of " + node.name + " as a list");
+      hb.appendChild(pillIcon(node));
+      hb.appendChild(el("span", "cmap-pill-name", node.name));
+      hb.appendChild(el("span", "cmap-pill-count", (node.degree != null ? node.degree : "many") + " connections"));
+      hb.addEventListener("click", function () { openHubView(nid); });
+      return hb;
     }
-    svg.appendChild(g);
-  });
-  var cg = document.createElementNS(NS, "g");
-  var cc = document.createElementNS(NS, "circle");
-  cc.setAttribute("cx", cx); cc.setAttribute("cy", cy); cc.setAttribute("r", "34");
-  cc.setAttribute("class", "atlas-center-dot");
-  var ct = document.createElementNS(NS, "text");
-  ct.setAttribute("x", cx); ct.setAttribute("y", cy + 52); ct.setAttribute("text-anchor", "middle");
-  var cl = String(center.name || centerId); if (cl.length > 24) cl = cl.slice(0, 23) + "...";
-  ct.textContent = cl;
-  cg.appendChild(cc); cg.appendChild(ct); svg.appendChild(cg);
-  return svg;
+    var pill = el("div", "cmap-pill" + (state.newIds[nid] ? " cmap-pill-new" : ""));
+    var main = el("button", "cmap-pill-main");
+    main.type = "button";
+    main.setAttribute("aria-label", "Preview " + node.name);
+    main.appendChild(pillIcon(node));
+    main.appendChild(el("span", "cmap-pill-name", node.name));
+    main.addEventListener("click", function () { openPreview(nid, main, { cmap: true }); });
+    pill.appendChild(main);
+    /* Branch expansion stops one level past the seed's neighbours,
+       so only depth-1 pills carry the +N badge. */
+    var hidden = (model.depth[nid] || 0) < 2 ? hiddenCount(nid) : 0;
+    if (hidden > 0 && state.expanded.indexOf(nid) < 0) {
+      var badge = el("button", "cmap-pill-badge", "+" + hidden);
+      badge.type = "button";
+      badge.setAttribute("aria-label", "Show " + hidden + " more connections of " + node.name);
+      badge.addEventListener("click", function () { expandBranch(nid); });
+      pill.appendChild(badge);
+    }
+    return pill;
+  }
+  function renderMap(structural, vis) {
+    var byQuad = {};
+    CMAP_QUADRANTS.forEach(function (q) { byQuad[q] = []; });
+    Object.keys(vis).forEach(function (nid) { if (vis[nid]) byQuad[structural.grouped[nid]].push(nid); });
+    CMAP_QUADRANTS.forEach(function (q) {
+      byQuad[q].sort(function (a, b) {
+        var ga = model.nodes[a].degree || 0, gb = model.nodes[b].degree || 0;
+        if (ga !== gb) return gb - ga;
+        var na = model.nodes[a].name, nb = model.nodes[b].name;
+        if (na !== nb) return na < nb ? -1 : 1;
+        return a < b ? -1 : 1;
+      });
+    });
+    var grid = el("div", "cmap-grid");
+    grid.style.zoom = String(CMAP_ZOOMS[state.zoom]);
+    /* Geometry: the map is a stack of bands, each a 3-column grid on
+       one shared column template, so the compass positions hold
+       (rulers above, ingredients left, correspondences right, uses
+       below) while every lane keeps its own row. A single 3x3 grid
+       squeezed the center column to ~76px at phone width, narrower
+       than the center pill itself, which then overflowed over the
+       neighbouring quadrant labels. Hub pills leave their lane and
+       render full width in a strip beside their band: a hub name
+       cannot wrap to two lines inside a ~117px side lane, and its
+       count badge split mid-phrase there. */
+    function quadCell(q) {
+      var cell = el("div", "cmap-quad cmap-quad-" + q);
+      cell.appendChild(el("span", "cmap-quad-label", CMAP_QUADRANT_LABEL[q]));
+      var pills = el("div", "cmap-pills");
+      byQuad[q].slice(0, CMAP_QUAD_CAP).forEach(function (nid) {
+        if (model.nodes[nid].hub) return; /* hubs render in the strip */
+        pills.appendChild(pillFor(nid));
+      });
+      if (byQuad[q].length > CMAP_QUAD_CAP) {
+        var more = el("button", "cmap-pill cmap-pill-more", "+" + (byQuad[q].length - CMAP_QUAD_CAP) + " more");
+        more.type = "button";
+        more.addEventListener("click", function () {
+          state.quad = q;
+          state.form = "list";
+          persistForm();
+          cmapSaveState(seedId, state);
+          render();
+        });
+        pills.appendChild(more);
+      }
+      cell.appendChild(pills);
+      return cell;
+    }
+    function hubStrip(quads) {
+      var hubs = [];
+      quads.forEach(function (q) {
+        byQuad[q].slice(0, CMAP_QUAD_CAP).forEach(function (nid) {
+          if (model.nodes[nid].hub) hubs.push(nid);
+        });
+      });
+      if (!hubs.length) return null;
+      var strip = el("div", "cmap-hubstrip");
+      hubs.forEach(function (nid) {
+        var hp = pillFor(nid);
+        hp.classList.add("cmap-pill-wide");
+        strip.appendChild(hp);
+      });
+      return strip;
+    }
+    function band(cells) {
+      var b = el("div", "cmap-band");
+      cells.forEach(function (c) { b.appendChild(c || el("div", "cmap-cell-empty")); });
+      return b;
+    }
+    var centerCell = el("div", "cmap-center");
+    var centerNode = model.nodes[seedId];
+    var cp = el("div", "cmap-center-pill");
+    cp.appendChild(el("span", "cmap-pill-name", centerNode ? centerNode.name : seedId));
+    centerCell.appendChild(cp);
+    if (state.expanded.length) {
+      /* A3: one Collapse control beside the center label returns
+         every expanded branch to depth 1. */
+      var collapse = el("button", "btn btn-small btn-quiet", "Collapse");
+      collapse.type = "button";
+      collapse.addEventListener("click", function () {
+        state.expanded = [];
+        state.newIds = {};
+        cmapSaveState(seedId, state);
+        rebuild().then(render);
+      });
+      centerCell.appendChild(collapse);
+    }
+    grid.appendChild(band([null, quadCell("rulers"), null]));
+    var topHubs = hubStrip(["rulers"]);
+    if (topHubs) grid.appendChild(topHubs);
+    grid.appendChild(band([quadCell("ingredients"), centerCell, quadCell("correspondences")]));
+    var sideHubs = hubStrip(["ingredients", "correspondences"]);
+    if (sideHubs) grid.appendChild(sideHubs);
+    grid.appendChild(band([quadCell("mentioned"), quadCell("uses"), null]));
+    var bottomHubs = hubStrip(["mentioned", "uses"]);
+    if (bottomHubs) grid.appendChild(bottomHubs);
+    content.appendChild(grid);
+    var zrow = el("div", "cmap-zoomrow");
+    var zOut = el("button", "btn btn-small", "\u2212");
+    zOut.type = "button"; zOut.setAttribute("aria-label", "Zoom out");
+    var zIn = el("button", "btn btn-small", "+");
+    zIn.type = "button"; zIn.setAttribute("aria-label", "Zoom in");
+    var zReset = el("button", "btn btn-small", "Reset");
+    zReset.type = "button"; zReset.setAttribute("aria-label", "Reset zoom");
+    function syncZoom() {
+      grid.style.zoom = String(CMAP_ZOOMS[state.zoom]);
+      zOut.disabled = state.zoom <= 0;
+      zIn.disabled = state.zoom >= CMAP_ZOOMS.length - 1;
+    }
+    zOut.addEventListener("click", function () { if (state.zoom > 0) { state.zoom--; syncZoom(); } });
+    zIn.addEventListener("click", function () { if (state.zoom < CMAP_ZOOMS.length - 1) { state.zoom++; syncZoom(); } });
+    zReset.addEventListener("click", function () { state.zoom = 2; syncZoom(); });
+    syncZoom();
+    zrow.appendChild(zOut); zrow.appendChild(zIn); zrow.appendChild(zReset);
+    content.appendChild(zrow);
+    var anyHub = Object.keys(vis).some(function (nid) { return vis[nid] && model.nodes[nid].hub; });
+    if (anyHub) {
+      content.appendChild(el("p", "claim-note cmap-hubline", "Hubs open as lists. A hub connects to many entries, so a list reads better than spokes."));
+    }
+    if (structural.overflow.length || model.unlistedOverflow) {
+      var row = el("button", "btn cmap-overflow-row", "+" + structural.overflowTotal + " more in list");
+      row.type = "button";
+      row.addEventListener("click", function () {
+        state.quad = null;
+        state.form = "list";
+        persistForm();
+        cmapSaveState(seedId, state);
+        render();
+        var g = document.getElementById("cmap-more");
+        if (g && g.scrollIntoView) g.scrollIntoView();
+      });
+      content.appendChild(row);
+    }
+    state.newIds = {};
+  }
 }
+
 
 /* ---------- views: favorites ---------- */
 function viewFavorites() {
@@ -2589,6 +3660,37 @@ function closeReaderSheet() {
 }
 function initChrome() {
   applySettings();
+  /* S2: arriving through the Search tab (or the header search button)
+     with no query is the one arrival that raises the keyboard. The tab
+     click plants a flag the search view consumes; if the reader is
+     already on the search view, focus moves straight away. */
+  document.querySelectorAll('a[href="#/search"]').forEach(function (a) {
+    a.addEventListener("click", function () {
+      try { sessionStorage.setItem("bos-focus-search", "1"); } catch (e) {}
+      var input = document.getElementById("searchInput");
+      if (input && !parseHash().params.get("q")) { try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); } }
+    });
+  });
+  /* T-4 (AGENTS.md, Android lane PRs #912/#914): Android WebView below
+     Chromium 140 returns env(safe-area-inset-bottom) as 0 while
+     edge-to-edge is mandatory, so the bottom nav and sheets consume
+     the --bos-safe-bottom variable instead of env() directly. When
+     env() reports 0 on an Android WebView or Chrome user agent, the
+     variable is set from the measured viewport shortfall. The test rig
+     cannot prove this class; it closes on Kyle's real phone. */
+  (function () {
+    var ua = navigator.userAgent || "";
+    if (!/Android/.test(ua) || !(/; wv\)/.test(ua) || /Chrome\//.test(ua))) return;
+    var probe = document.createElement("div");
+    probe.style.cssText = "position:fixed;left:0;bottom:0;width:0;height:0;padding-bottom:env(safe-area-inset-bottom);visibility:hidden;pointer-events:none;";
+    document.body.appendChild(probe);
+    var envVal = probe.getBoundingClientRect().height;
+    probe.remove();
+    if (envVal > 0) return;
+    var vv = window.visualViewport;
+    var measured = vv ? Math.round(window.innerHeight - vv.height) : 0;
+    if (measured > 0) document.documentElement.style.setProperty("--bos-safe-bottom", measured + "px");
+  })();
   var panel = document.getElementById("readerPanel");
   document.getElementById("readerBtn").addEventListener("click", openReaderSheet);
   document.getElementById("readerClose").addEventListener("click", closeReaderSheet);
@@ -2690,7 +3792,7 @@ function route() {
   if (!p.length) return viewHome();
   if (p[0] === "browse") return viewBrowse();
   if (p[0] === "volume" && p[1]) return viewVolume(p[1], r.params);
-  if (p[0] === "search") return viewSearch(r.params);
+  if (p[0] === "search") return viewSearch(r.params, { restoreY: wasPop ? savedScrollFor("#/search") : null });
   if (p[0] === "intentions") return viewIntentions();
   if (p[0] === "intention" && p[1]) return viewIntention(p[1]);
   if (p[0] === "materials") return viewMaterials();

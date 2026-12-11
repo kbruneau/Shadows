@@ -113,6 +113,45 @@ check('local graph returns nodes', r.status === 200 && JSON.stringify(r.body).le
 }
 r = await call('/api/today');
 check('today returns moon phase', r.status === 200 && JSON.stringify(r.body).includes('moon'));
+// --- today extensions (Phase 5a): requested date, moon sign, planetary hours ---
+const ZODIAC = ['Aries', 'Taurus', 'Gemini', 'Cancer', 'Leo', 'Virgo', 'Libra', 'Scorpio', 'Sagittarius', 'Capricorn', 'Aquarius', 'Pisces'];
+const CHALDEAN = ['Saturn', 'Jupiter', 'Mars', 'Sun', 'Venus', 'Mercury', 'Moon'];
+check(
+  'today default shape unchanged (fields + types)',
+  typeof r.body.date === 'string' && typeof r.body.datetime === 'string' && typeof r.body.weekday === 'string' &&
+    typeof r.body.planetary_day_ruler === 'string' && typeof r.body.moon_phase === 'string' &&
+    typeof r.body.moon_age_days === 'number' && typeof r.body.illumination === 'number',
+  JSON.stringify(r.body).slice(0, 200),
+);
+check('today default adds moon_sign, a zodiac sign', ZODIAC.includes(r.body.moon_sign), String(r.body.moon_sign));
+check('today without lat/lon omits planetary hours entirely', !('planetary_hours' in r.body) && !('sunrise' in r.body) && !('sunset' in r.body));
+r = await call('/api/today?date=2026-06-21');
+check(
+  'today requested 2026-06-21: Sunday, ruler Sun, date echoed',
+  r.body.date === '2026-06-21' && r.body.weekday === 'Sunday' && r.body.planetary_day_ruler === 'Sun',
+  JSON.stringify(r.body).slice(0, 200),
+);
+check('today requested date still returns a zodiac moon_sign', ZODIAC.includes(r.body.moon_sign), String(r.body.moon_sign));
+r = await call('/api/today?date=2026-06-21&lat=41.3&lon=-72.7&tz=-240');
+const ph = r.body.planetary_hours || {};
+const hourLen = (h) => (Date.parse(h.end) - Date.parse(h.start)) / 60000;
+check('today with lat/lon returns sunrise before sunset', typeof r.body.sunrise === 'string' && typeof r.body.sunset === 'string' && Date.parse(r.body.sunrise) < Date.parse(r.body.sunset), `${r.body.sunrise} .. ${r.body.sunset}`);
+check('planetary hours: 12 day + 12 night entries', (ph.day || []).length === 12 && (ph.night || []).length === 12, JSON.stringify(Object.keys(ph)));
+check('planetary hours: first day ruler is the day ruler (Sun)', ph.day?.[0]?.ruler === 'Sun', ph.day?.[0]?.ruler);
+{
+  const seq = [...(ph.day || []), ...(ph.night || [])].map((h) => h.ruler);
+  const start = CHALDEAN.indexOf('Sun');
+  check('planetary rulers follow Chaldean order across day into night', seq.length === 24 && seq.every((name, i) => CHALDEAN[(start + i) % 7] === name), seq.join(','));
+}
+check(
+  'planetary hour boundaries contiguous (end = next start, day into night)',
+  (ph.day || []).every((h, i, a) => i === 0 || a[i - 1].end === h.start) &&
+    (ph.night || []).every((h, i, a) => i === 0 || a[i - 1].end === h.start) &&
+    ph.day?.[11]?.end === ph.night?.[0]?.start,
+);
+check('planetary hours: sunrise/sunset match series ends', ph.day?.[0]?.start === r.body.sunrise && ph.day?.[11]?.end === r.body.sunset);
+check('June at 41N: day hours longer than night hours', hourLen(ph.day?.[0] || {}) > hourLen(ph.night?.[0] || {}), `${hourLen(ph.day?.[0] || {})} vs ${hourLen(ph.night?.[0] || {})}`);
+check('planetary hours current is null for a date that is not today', ph.current === null, JSON.stringify(ph.current));
 
 // --- personal layer + multi-user partitioning ---
 const A = 'kyle@example.com', B = 'other@example.com';

@@ -886,19 +886,204 @@ function moonInfo(now) {
   };
 }
 
-function today() {
-  const now = new Date();
-  return json(
-    {
-      date: now.toISOString().slice(0, 10),
-      datetime: now.toISOString(),
-      weekday: now.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }),
-      planetary_day_ruler: DAY_RULERS[now.getUTCDay()],
-      ...moonInfo(now),
-    },
-    200,
-    SEARCH_CACHE,
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const ZODIAC_SIGNS = [
+  'Aries', 'Taurus', 'Gemini', 'Cancer', 'Leo', 'Virgo',
+  'Libra', 'Scorpio', 'Sagittarius', 'Capricorn', 'Aquarius', 'Pisces',
+];
+const CHALDEAN_ORDER = ['Saturn', 'Jupiter', 'Mars', 'Sun', 'Venus', 'Mercury', 'Moon'];
+
+// Approximate ecliptic longitude of the Moon in degrees, from the truncated
+// Meeus series (main perturbation terms only; good to ~0.3 degrees, which is
+// plenty for sign determination). Used for moon_sign only.
+function moonLongitude(instant) {
+  const rad = Math.PI / 180;
+  const d = instant.getTime() / 86400000 - 10957.5; // days since J2000.0
+  const meanLong = 218.316 + 13.176396 * d;
+  const meanAnomaly = 134.963 + 13.064993 * d;
+  const meanDistance = 93.272 + 13.22935 * d;
+  const meanElongation = 297.85 + 12.190749 * d;
+  const sunAnomaly = 357.529 + 0.985601 * d;
+  let lon =
+    meanLong +
+    6.289 * Math.sin(meanAnomaly * rad) +
+    1.274 * Math.sin((2 * meanElongation - meanAnomaly) * rad) +
+    0.658 * Math.sin(2 * meanElongation * rad) +
+    0.214 * Math.sin(2 * meanAnomaly * rad) -
+    0.186 * Math.sin(sunAnomaly * rad) -
+    0.114 * Math.sin(2 * meanDistance * rad);
+  lon = ((lon % 360) + 360) % 360;
+  return lon;
+}
+
+// Sunrise/sunset instants (ms) for the UTC calendar date starting at
+// utcMidnightMs, via the NOAA Solar Calculator approximation: fractional-year
+// series for the equation of time and solar declination, hour angle at the
+// 90.833 degree zenith. Returns null during polar day/night (no sunrise).
+function sunEvents(utcMidnightMs, lat, lon) {
+  const yearStart = Date.UTC(new Date(utcMidnightMs).getUTCFullYear(), 0, 0);
+  const dayOfYear = Math.floor((utcMidnightMs - yearStart) / 86400000);
+  const gamma = ((2 * Math.PI) / 365) * (dayOfYear - 1); // hour term is 0 at local noon
+  const eqtime =
+    229.18 *
+    (0.000075 +
+      0.001868 * Math.cos(gamma) -
+      0.032077 * Math.sin(gamma) -
+      0.014615 * Math.cos(2 * gamma) -
+      0.040849 * Math.sin(2 * gamma)); // minutes
+  const decl =
+    0.006918 -
+    0.399912 * Math.cos(gamma) +
+    0.070257 * Math.sin(gamma) -
+    0.006758 * Math.cos(2 * gamma) +
+    0.000907 * Math.sin(2 * gamma) -
+    0.002697 * Math.cos(3 * gamma) +
+    0.00148 * Math.sin(3 * gamma); // radians
+  const latRad = (lat * Math.PI) / 180;
+  const cosHourAngle =
+    Math.cos((90.833 * Math.PI) / 180) / (Math.cos(latRad) * Math.cos(decl)) -
+    Math.tan(latRad) * Math.tan(decl);
+  if (!(cosHourAngle >= -1 && cosHourAngle <= 1)) return null;
+  const hourAngleDeg = (Math.acos(cosHourAngle) * 180) / Math.PI;
+  return {
+    sunrise: utcMidnightMs + (720 - 4 * (lon + hourAngleDeg) - eqtime) * 60000,
+    sunset: utcMidnightMs + (720 - 4 * (lon - hourAngleDeg) - eqtime) * 60000,
+  };
+}
+
+// Sunrise/sunset instants for one local calendar date (y/m/d at tz offset).
+// Evaluates the NOAA date whose UTC day contains the local noon, with a
+// one-day correction if the found sunrise falls outside the local day.
+function sunForLocalDate(y, m, d, tz, lat, lon) {
+  const localMidnight = Date.UTC(y, m - 1, d) - tz * 60000;
+  const noon = new Date(localMidnight + 12 * 3600000);
+  const utcMidnight = Date.UTC(noon.getUTCFullYear(), noon.getUTCMonth(), noon.getUTCDate());
+  let events = sunEvents(utcMidnight, lat, lon);
+  if (!events) return null;
+  if (events.sunrise < localMidnight) {
+    const next = sunEvents(utcMidnight + 86400000, lat, lon);
+    if (next && next.sunrise >= localMidnight && next.sunrise < localMidnight + 86400000) {
+      events = { sunrise: next.sunrise, sunset: events.sunset };
+    }
+  } else if (events.sunrise >= localMidnight + 86400000) {
+    const prev = sunEvents(utcMidnight - 86400000, lat, lon);
+    if (prev && prev.sunrise >= localMidnight) {
+      events = { sunrise: prev.sunrise, sunset: events.sunset };
+    }
+  }
+  if (!(events.sunset > events.sunrise)) return null;
+  return events;
+}
+
+// Format an instant as ISO 8601 in the client's local time (tz = minutes east of UTC).
+function localIso(ms, tz) {
+  const p = (n) => String(n).padStart(2, '0');
+  const shifted = new Date(ms + tz * 60000);
+  const abs = Math.abs(tz);
+  const offset = `${tz < 0 ? '-' : '+'}${p(Math.floor(abs / 60))}:${p(abs % 60)}`;
+  return (
+    `${shifted.getUTCFullYear()}-${p(shifted.getUTCMonth() + 1)}-${p(shifted.getUTCDate())}` +
+    `T${p(shifted.getUTCHours())}:${p(shifted.getUTCMinutes())}:${p(shifted.getUTCSeconds())}${offset}`
   );
+}
+
+// One 12-hour series (day or night) between two instants, rulers advancing
+// through the Chaldean order from firstRulerIdx. Boundaries are rounded to
+// whole minutes once, so each hour's end string equals the next hour's start.
+function hourSeries(startMs, endMs, firstRulerIdx, tz, nowMs) {
+  const step = (endMs - startMs) / 12;
+  const hours = [];
+  let current = null;
+  for (let i = 0; i < 12; i++) {
+    const start = Math.round((startMs + step * i) / 60000) * 60000;
+    const end = Math.round((startMs + step * (i + 1)) / 60000) * 60000;
+    if (nowMs !== null && nowMs >= start && nowMs < end) current = i + 1;
+    hours.push({
+      n: i + 1,
+      ruler: CHALDEAN_ORDER[(firstRulerIdx + i) % 7],
+      start: localIso(start, tz),
+      end: localIso(end, tz),
+    });
+  }
+  return { hours, current };
+}
+
+function today(url) {
+  const now = new Date();
+  const params = url ? url.searchParams : new URLSearchParams();
+  // Lenient params: invalid values fall back to defaults rather than erroring,
+  // so the Today sheet never blanks on a bad query string.
+  let tz = Number.parseInt(params.get('tz') ?? '', 10);
+  if (!Number.isFinite(tz)) tz = 0;
+  tz = Math.max(-840, Math.min(840, tz));
+
+  let dateStr = now.toISOString().slice(0, 10);
+  const dateParam = params.get('date');
+  if (dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+    const [py, pm, pd] = dateParam.split('-').map(Number);
+    const probe = new Date(Date.UTC(py, pm - 1, pd));
+    if (probe.getUTCFullYear() === py && probe.getUTCMonth() === pm - 1 && probe.getUTCDate() === pd) {
+      dateStr = dateParam;
+    }
+  }
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const isRequested = dateStr !== now.toISOString().slice(0, 10);
+  // For a requested date, describe that local date: weekday/ruler come from
+  // the calendar date itself and the moon is evaluated at its local noon.
+  // With no date param, everything describes the current instant, as before.
+  const instant = isRequested ? new Date(Date.UTC(y, m - 1, d, 12) - tz * 60000) : now;
+  const weekdayIdx = isRequested
+    ? new Date(Date.UTC(y, m - 1, d)).getUTCDay()
+    : now.getUTCDay();
+
+  const body = {
+    date: dateStr,
+    datetime: instant.toISOString(),
+    weekday: WEEKDAY_NAMES[weekdayIdx],
+    planetary_day_ruler: DAY_RULERS[weekdayIdx],
+    ...moonInfo(instant),
+    moon_sign: ZODIAC_SIGNS[Math.floor(moonLongitude(instant) / 30) % 12],
+  };
+
+  // Planetary hours need a location; without one they are omitted entirely
+  // (never fabricated). tz still applies to the requested-date fields above.
+  const lat = Number.parseFloat(params.get('lat') ?? '');
+  const lon = Number.parseFloat(params.get('lon') ?? '');
+  if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+    const todayLocal = new Date(now.getTime() + tz * 60000).toISOString().slice(0, 10);
+    const nowMs = dateStr === todayLocal ? now.getTime() : null;
+    const day = sunForLocalDate(y, m, d, tz, lat, lon);
+    const nextDate = new Date(Date.UTC(y, m - 1, d) + 86400000);
+    const tomorrow = day
+      ? sunForLocalDate(
+          nextDate.getUTCFullYear(),
+          nextDate.getUTCMonth() + 1,
+          nextDate.getUTCDate(),
+          tz,
+          lat,
+          lon,
+        )
+      : null;
+    if (day && tomorrow) {
+      const firstIdx = CHALDEAN_ORDER.indexOf(DAY_RULERS[weekdayIdx]);
+      const daySeries = hourSeries(day.sunrise, day.sunset, firstIdx, tz, nowMs);
+      const nightSeries = hourSeries(day.sunset, tomorrow.sunrise, firstIdx + 12, tz, nowMs);
+      body.sunrise = localIso(Math.round(day.sunrise / 60000) * 60000, tz);
+      body.sunset = localIso(Math.round(day.sunset / 60000) * 60000, tz);
+      body.planetary_hours = {
+        day: daySeries.hours,
+        night: nightSeries.hours,
+        current:
+          daySeries.current !== null
+            ? { period: 'day', n: daySeries.current }
+            : nightSeries.current !== null
+              ? { period: 'night', n: nightSeries.current }
+              : null,
+      };
+    }
+  }
+
+  return json(body, 200, SEARCH_CACHE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1780,7 +1965,7 @@ export default {
         } else if (segments[1] === 'facets' && segments.length === 2 && request.method === 'GET') {
           response = await facets(env);
         } else if (segments[1] === 'today' && segments.length === 2 && request.method === 'GET') {
-          response = today();
+          response = today(url);
         } else if (segments[1] === 'health' && segments.length === 2) {
           response = json({ ok: true, service: 'book-of-shadows' }, 200, NO_STORE);
         } else {

@@ -5,8 +5,10 @@
    network first like the personal layer (cache is only the offline fallback);
    stale-while-revalidate showed one-beat-stale notes/favorites after a change.
    Personal layer (/api/me/*): network first, never cache writes, GETs fall back to cache.
-   Offline navigation fallback: serve the cached shell with an offline notice. */
-var VERSION = "bos-v2";
+   Offline navigation fallback: serve the cached shell with an offline notice.
+   The client snapshot layer in app.js (SNAPSHOT_VERSION) is versioned
+   alongside this worker: bump both together when payload shapes change. */
+var VERSION = "bos-v3";
 var SHELL_CACHE = VERSION + "-shell";
 var CATALOG_CACHE = VERSION + "-catalog";
 var PERSONAL_CACHE = VERSION + "-personal";

@@ -66,7 +66,12 @@ function api(path, opts) {
     }
     if (res.status === 204) return null;
     var ct = res.headers.get("content-type") || "";
-    return ct.indexOf("json") >= 0 ? res.json() : res.text();
+    if (ct.indexOf("json") < 0) return res.text();
+    return res.json().then(function (data) {
+      /* Write-through for the instant-paint snapshot layer below. */
+      if (!opts.method || opts.method === "GET") snapStore(path, data);
+      return data;
+    });
   });
 }
 function toRoman(n) {
@@ -78,6 +83,125 @@ function toRoman(n) {
   return out;
 }
 function apiSoft(path) { return api(path).catch(function () { return null; }); }
+
+/* ---------- instant paint: the client snapshot layer ----------
+   The Compendium trick: views render IMMEDIATELY from the last-good
+   JSON kept on this device, then swap in the fresh response when it
+   lands. Snapshots cover catalog GETs only: /api/volumes, volume
+   entry pages, single entries, /api/today (the path carries its
+   date and geo, so each day keys separately), and /api/facets.
+   Personal-layer routes are never snapshotted: they are
+   user-specific and already network-first. Search results are not
+   snapshotted either (query freshness matters), except the facets
+   payload the filters use.
+   Guards (the Compendium PR #1564 lesson): a background response
+   that errors, comes back empty, or arrives in a degraded shape
+   NEVER overwrites a good snapshot and never swaps a view. The
+   store carries a version; on a mismatch it is dropped and rebuilt
+   (the service worker version is bumped alongside). */
+var SNAPSHOT_VERSION = 1;
+var SNAP_PREFIX = "bos-snap-" + SNAPSHOT_VERSION + ":";
+var SNAP_INDEX_KEY = SNAP_PREFIX + "__index";
+var SNAP_MAX_ENTRIES = 40;
+var SNAP_MAX_BYTES = 2621440; /* about 2.5 MB of JSON */
+(function dropStaleSnapshots() {
+  try {
+    var doomed = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (k && k.indexOf("bos-snap-") === 0 && k.indexOf(SNAP_PREFIX) !== 0) doomed.push(k);
+    }
+    doomed.forEach(function (k) { localStorage.removeItem(k); });
+  } catch (e) { /* storage unavailable: snapshots simply never persist */ }
+})();
+function snapEligible(path) {
+  if (typeof path !== "string" || path.indexOf("/api/") !== 0) return false;
+  if (path.indexOf("/api/me/") === 0) return false;
+  if (path === "/api/volumes" || path === "/api/facets") return true;
+  if (path.indexOf("/api/volumes/") === 0) return true;
+  if (path.indexOf("/api/today") === 0) return true;
+  if (path.indexOf("/api/entries/") === 0 && path.indexOf("/graph") < 0) return true;
+  return false;
+}
+/* The size of the payload's main content, for the degraded-shape
+   guard: a list's length, an entry's presence, or a key count.
+   -1 means the shape is not recognisable at all. */
+function snapMeasure(path, data) {
+  if (!data || typeof data !== "object") return -1;
+  if (path === "/api/volumes") return asArray(data, ["volumes", "results"]).length;
+  if (path.indexOf("/api/volumes/") === 0) {
+    var items = asArray(data, ["entries", "items", "results"]);
+    if (items.length) return items.length;
+    return data.total ? 1 : 0;
+  }
+  if (path.indexOf("/api/entries/") === 0) {
+    var e = data.entry && typeof data.entry === "object" ? data.entry : data;
+    return e && e.name ? 1 : -1;
+  }
+  return Object.keys(data).length;
+}
+function snapOk(path, data, prev) {
+  var m = snapMeasure(path, data);
+  if (m <= 0) return false;
+  if (prev && snapMeasure(path, prev) > 0 && m === 0) return false;
+  return true;
+}
+function snapRead(path) {
+  try {
+    var raw = localStorage.getItem(SNAP_PREFIX + path);
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (e) { return null; }
+}
+function snapIndex() {
+  try {
+    var idx = JSON.parse(localStorage.getItem(SNAP_INDEX_KEY) || "[]");
+    return Array.isArray(idx) ? idx : [];
+  } catch (e) { return []; }
+}
+function snapStore(path, data) {
+  if (!snapEligible(path)) return;
+  try {
+    if (!snapOk(path, data, snapRead(path))) return;
+    var clean = data;
+    if (path.indexOf("/api/entries/") === 0) {
+      /* Entry payloads embed the caller's personal layer (my). The
+         snapshot is a catalog cache, so the personal layer is
+         stripped before anything is stored; the fresh fetch that
+         follows a snapshot render carries the real thing. */
+      clean = JSON.parse(JSON.stringify(data));
+      delete clean.my;
+      if (clean.entry && typeof clean.entry === "object") delete clean.entry.my;
+    }
+    var text = JSON.stringify(clean);
+    localStorage.setItem(SNAP_PREFIX + path, text);
+    var idx = snapIndex().filter(function (x) { return x && x.k !== path; });
+    idx.push({ k: path, t: Date.now(), b: text.length });
+    /* LRU eviction, oldest first, by entry count and total size. */
+    idx.sort(function (a, b) { return a.t - b.t; });
+    var total = 0;
+    idx.forEach(function (x) { total += x.b || 0; });
+    while (idx.length > SNAP_MAX_ENTRIES || (total > SNAP_MAX_BYTES && idx.length > 1)) {
+      var old = idx.shift();
+      total -= old.b || 0;
+      try { localStorage.removeItem(SNAP_PREFIX + old.k); } catch (e) {}
+    }
+    localStorage.setItem(SNAP_INDEX_KEY, JSON.stringify(idx));
+  } catch (e) { /* quota or private mode: skip silently */ }
+}
+/* Render from the snapshot now, then again from the network when it
+   lands and actually differs. The callback receives (data, isSnap). */
+function snapFirst(path, onData) {
+  var snap = snapRead(path);
+  if (snap) onData(snap, true);
+  apiSoft(path).then(function (fresh) {
+    if (!fresh) return;
+    if (snap && JSON.stringify(fresh) === JSON.stringify(snap)) return;
+    onData(fresh, false);
+  });
+  return snap;
+}
 
 /* ---------- skeleton loading states (exact layout, from first paint) ---------- */
 function skelLine(cls) { return el("div", "skel skel-line" + (cls ? " " + cls : "")); }
@@ -367,11 +491,19 @@ function entryLinkBtn(item) {
 var volumesCachePromise = null;
 function getVolumes() {
   if (!volumesCachePromise) {
-    volumesCachePromise = apiSoft("/api/volumes").then(function (data) {
-      return asArray(data, ["volumes", "results"]).map(normVolume);
-    });
+    var snap = snapRead("/api/volumes");
+    if (snap) {
+      /* Instant paint: serve the snapshot now and refresh the
+         cached promise in the background for later callers. */
+      volumesCachePromise = Promise.resolve(snap);
+      apiSoft("/api/volumes").then(function (d) { if (d) volumesCachePromise = Promise.resolve(d); });
+    } else {
+      volumesCachePromise = apiSoft("/api/volumes");
+    }
   }
-  return volumesCachePromise;
+  return volumesCachePromise.then(function (data) {
+    return asArray(data, ["volumes", "results"]).map(normVolume);
+  });
 }
 
 /* Empty state for an index that is still being built: one sentence plus
@@ -471,60 +603,146 @@ function closePreview() {
   document.getElementById("previewBody").innerHTML = "";
   if (previewReturnFocus && previewReturnFocus.focus) previewReturnFocus.focus();
 }
+/* The richness rule: a preview must earn its tap. After the entry is
+   fetched, the sheet opens only when it would carry something beyond
+   the name and the Open button: a summary, correspondences, safety
+   data, or connection context beyond the bare verb (a mentioning
+   sentence from the caller's edge). When none of that exists, the
+   original tap navigates straight to the entry instead. The
+   Connections map is the one exception (Addendum 2 A3): its pills
+   always open the sheet, because Centre on this lives there. */
+function previewIsRich(e, opts) {
+  if (!e) return false;
+  if (e.summary && String(e.summary).trim()) return true;
+  if (corrPairs(e, 1).length) return true;
+  if (safetyInfo(e)) return true;
+  if (opts && opts.context && String(opts.context).trim()) return true;
+  return false;
+}
+function previewBodyContent(e, opts) {
+  var frag = document.createDocumentFragment();
+  /* Media first: the entry's lead image, or its monogram plate in
+     the same spirit as the entry page's no-image treatment. */
+  var imgSrc = "";
+  asArray(e.images).forEach(function (im) {
+    if (imgSrc) return;
+    var key = im.url || im.r2_key || im.key || im.src || "";
+    if (key) imgSrc = (String(key).indexOf("http") === 0 || String(key).charAt(0) === "/") ? key : "/api/img/" + key;
+  });
+  if (imgSrc) {
+    var fig = el("figure", "preview-media");
+    var img = el("img"); img.src = imgSrc; img.alt = ""; img.loading = "lazy";
+    fig.appendChild(img); frag.appendChild(fig);
+  } else {
+    var plate = el("div", "monogram-plate preview-plate");
+    plate.setAttribute("aria-hidden", "true");
+    plate.appendChild(el("span", "monogram-initials", monogramInitials(e.name)));
+    frag.appendChild(plate);
+  }
+  var h = el("h2", null, e.name); h.id = "previewTitle"; frag.appendChild(h);
+  /* Status pill, type, and volume on one line. */
+  var pills = el("div", "pill-row");
+  if (e.status === "built") pills.appendChild(el("span", "pill pill-built", "Full entry"));
+  else if (e.status === "catalog") pills.appendChild(el("span", "pill pill-catalog", "Catalog entry"));
+  if (e.category) pills.appendChild(el("span", "pill", e.category));
+  if (e.volume_number != null) pills.appendChild(el("span", "pill", "Volume " + e.volume_number + (e.volume_title ? " \u00B7 " + e.volume_title : "")));
+  if (pills.children.length) frag.appendChild(pills);
+  /* The summary lead, held to three lines. */
+  if (e.summary) frag.appendChild(el("p", "preview-summary", e.summary));
+  /* Connection context: how this entry connects to the one the
+     reader is standing on. The verb phrase names the relationship;
+     for Mentioned in (incoming) edges the mentioning sentence rides
+     along, truncated at 140 characters (E4). */
+  if (opts.verb || opts.context) {
+    var ctxBox = el("div", "preview-context");
+    if (opts.verb) ctxBox.appendChild(el("span", "preview-verb", opts.verb));
+    if (opts.context) {
+      var ctx = String(opts.context);
+      if (opts.dir === "in" && ctx.length > 140) ctx = ctx.slice(0, 140).replace(/\s+$/, "") + "\u2026";
+      ctxBox.appendChild(el("p", null, ctx));
+    }
+    frag.appendChild(ctxBox);
+  }
+  /* Top correspondences as chips, at most three. */
+  var pairs = corrPairs(e, 3);
+  if (pairs.length) {
+    var row = el("p", "chip-row");
+    var nameToId = edgeNameMap(e);
+    pairs.forEach(function (p) { row.appendChild(corrLink(p, nameToId)); row.appendChild(document.createTextNode(" ")); });
+    row.querySelectorAll("a").forEach(function (a) { a.addEventListener("click", closePreview); });
+    frag.appendChild(row);
+  }
+  /* Safety badge in the strip colors, when the entry carries
+     safety data. */
+  var info = safetyInfo(e);
+  if (info) {
+    var badgeLine = el("p");
+    badgeLine.appendChild(el("span", "badge preview-safety " + (info.danger ? "safety-danger" : "safety-caution"), "Safety: " + info.level));
+    frag.appendChild(badgeLine);
+  }
+  /* Actions. The map variant (Addendum 2 A3) also carries Centre on
+     this, which re-seeds the map on the previewed entry. */
+  var actions = el("div", "preview-actions");
+  if (opts.cmap) {
+    var centre = el("button", "btn", "Centre on this");
+    centre.type = "button";
+    centre.addEventListener("click", function () {
+      closePreview();
+      location.hash = "#/atlas/" + escId(e.id);
+    });
+    actions.appendChild(centre);
+  }
+  var open = el("a", "btn btn-primary", "Open entry");
+  open.href = "#/entry/" + escId(e.id);
+  open.addEventListener("click", closePreview);
+  actions.appendChild(open);
+  frag.appendChild(actions);
+  return frag;
+}
 function openPreview(id, fromEl, opts) {
+  opts = opts || {};
   previewReturnFocus = fromEl || document.activeElement;
   var pc = document.getElementById("previewCard");
   var body = document.getElementById("previewBody");
-  body.innerHTML = ""; body.appendChild(el("p", "loading", "Loading preview..."));
-  pc.hidden = false;
-  document.getElementById("previewClose").focus();
-  api("/api/entries/" + escId(id)).then(function (raw) {
-    var e = normEntry(raw);
+  var isAtlas = !!opts.cmap;
+  var settled = false;
+  var slowTimer = null;
+  function showLoading() {
     body.innerHTML = "";
-    var h = el("h2", null, e.name); h.id = "previewTitle"; body.appendChild(h);
-    var meta = el("div", "meta-row");
-    if (e.volume_number != null) meta.appendChild(el("span", null, "Volume " + e.volume_number));
-    if (e.category) meta.appendChild(el("span", null, e.category));
-    var badge = safetyBadge(e.safety_level);
-    if (badge) meta.appendChild(el("span", "safety-icon", badge));
-    body.appendChild(meta);
-    if (e.summary) body.appendChild(el("p", null, e.summary));
-    var pairs = corrPairs(e, 4);
-    if (pairs.length) {
-      var row = el("p");
-      pairs.forEach(function (p) { row.appendChild(corrLink(p)); row.appendChild(document.createTextNode(" ")); });
-      body.appendChild(row);
-    }
-    if (opts && opts.cmap) {
-      /* Connections map variant (Addendum 2 A3): the sheet carries
-         two labelled actions. Centre on this re-seeds the map on the
-         previewed entry; Open entry navigates to its page. */
-      var actions = el("div", "preview-actions");
-      var centre = el("button", "btn", "Centre on this");
-      centre.type = "button";
-      centre.addEventListener("click", function () {
-        closePreview();
-        location.hash = "#/atlas/" + escId(e.id);
-      });
-      actions.appendChild(centre);
-      var openC = el("a", "btn btn-primary", "Open entry");
-      openC.href = "#/entry/" + escId(e.id);
-      openC.addEventListener("click", closePreview);
-      actions.appendChild(openC);
-      body.appendChild(actions);
+    body.appendChild(el("p", "loading", "Loading preview..."));
+    pc.hidden = false;
+  }
+  if (isAtlas) showLoading();
+  else {
+    /* Non-map previews fetch first and open only if rich (see the
+       richness rule above). A slow fetch still earns feedback: the
+       loading sheet appears after a beat, then resolves into the
+       preview or closes into the navigation. */
+    slowTimer = window.setTimeout(function () { if (!settled) showLoading(); }, 350);
+  }
+  api("/api/entries/" + escId(id)).then(function (raw) {
+    settled = true;
+    if (slowTimer) window.clearTimeout(slowTimer);
+    var e = normEntry(raw);
+    if (!isAtlas && !previewIsRich(e, opts)) {
+      pc.hidden = true;
+      location.hash = "#/entry/" + escId(e.id);
       return;
     }
-    var open = el("a", "btn btn-primary", "Open this entry");
-    open.href = "#/entry/" + escId(e.id);
-    open.addEventListener("click", closePreview);
-    body.appendChild(open);
+    body.innerHTML = "";
+    body.appendChild(previewBodyContent(e, opts));
+    pc.hidden = false;
+    document.getElementById("previewClose").focus();
   }).catch(function () {
+    settled = true;
+    if (slowTimer) window.clearTimeout(slowTimer);
     body.innerHTML = "";
     body.appendChild(el("p", null, "This preview could not be loaded. You can still open the entry directly."));
-    var open = el("a", "btn btn-primary", "Open this entry");
+    var open = el("a", "btn btn-primary", "Open entry");
     open.href = "#/entry/" + escId(id);
     open.addEventListener("click", closePreview);
     body.appendChild(open);
+    pc.hidden = false;
   });
 }
 document.addEventListener("click", function (ev) {
@@ -855,7 +1073,7 @@ function viewHome() {
     if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openTodaySheet(strip); }
   });
   today.appendChild(strip); root.appendChild(today);
-  apiSoft(todayUrl(localDateStr(new Date()))).then(function (t) {
+  function fillToday(t) {
     strip.innerHTML = "";
     if (!t || typeof t !== "object") { strip.appendChild(el("span", null, "Today: moon and timing will appear here when the almanac is connected.")); return; }
     /* Almanac line: "Friday, December 11 · New Moon · Venus day". */
@@ -883,6 +1101,16 @@ function viewHome() {
       var s = el("span"); var st = el("strong", null, b[0] + ": "); s.appendChild(st); s.appendChild(document.createTextNode(b[1])); strip.appendChild(s);
     });
     if (!bits.length) strip.appendChild(el("span", null, "Today: nothing special marked. A good day for reading."));
+  }
+  /* Instant paint: today's snapshot fills the card at once; the
+     fresh almanac swaps in only when it differs. */
+  var todayPath = todayUrl(localDateStr(new Date()));
+  var snapT = snapRead(todayPath);
+  if (snapT) fillToday(snapT);
+  apiSoft(todayPath).then(function (t) {
+    if (t && typeof t === "object") {
+      if (!snapT || JSON.stringify(t) !== JSON.stringify(snapT)) fillToday(t);
+    } else if (!snapT) fillToday(null);
   });
 
   /* Search hero: one row, input and gold button, straight to the
@@ -933,7 +1161,10 @@ function viewHome() {
   lensRow.appendChild(lensMaterial);
   mapSec.appendChild(lensRow);
   root.appendChild(mapSec);
-  apiSoft("/api/facets").then(function (f) {
+  var facetBox = el("div");
+  mapSec.appendChild(facetBox);
+  function fillFacets(f) {
+    facetBox.innerHTML = "";
     if (!f) return;
     function chipRow(label, vals, param) {
       var items = asArray(vals).slice(0, 6);
@@ -949,11 +1180,12 @@ function viewHome() {
         row.appendChild(a);
         row.appendChild(document.createTextNode(" "));
       });
-      mapSec.appendChild(row);
+      facetBox.appendChild(row);
     }
     chipRow("Planets", f.planets || f.planet, "planet");
     chipRow("Elements", f.elements || f.element, "element");
-  });
+  }
+  snapFirst("/api/facets", fillFacets);
 
   var contWrap = el("section"); contWrap.id = "continueRail"; contWrap.hidden = true;
   contWrap.appendChild(el("h2", null, "Continue reading"));
@@ -976,7 +1208,7 @@ function viewHome() {
 
 /* Shared by Home and the Browse tab: the canonical 18-volume list. */
 function fillVolumeList(list) {
-  api("/api/volumes").then(function (data) {
+  function renderVols(data) {
     var vols = asArray(data, ["volumes", "results"]).map(normVolume);
     list.innerHTML = "";
     vols.sort(function (a, b) { return (a.number || 0) - (b.number || 0); });
@@ -993,7 +1225,17 @@ function fillVolumeList(list) {
       li.appendChild(a); list.appendChild(li);
     });
     if (!vols.length) list.appendChild(el("li", null, "No volumes returned yet."));
-  }).catch(function (err) { list.innerHTML = ""; list.appendChild(el("li", null, "Volumes could not be loaded. " + err.message)); });
+  }
+  /* Instant paint: the snapshot renders first; the fresh list swaps
+     in only when it actually differs. */
+  var snap = snapRead("/api/volumes");
+  if (snap) renderVols(snap);
+  api("/api/volumes").then(function (data) {
+    if (!snap || JSON.stringify(data) !== JSON.stringify(snap)) renderVols(data);
+  }).catch(function (err) {
+    if (snap) return;
+    list.innerHTML = ""; list.appendChild(el("li", null, "Volumes could not be loaded. " + err.message));
+  });
 }
 
 /* ---------- views: browse (the volume list as its own tab) ---------- */
@@ -1080,18 +1322,28 @@ function viewVolume(num, params) {
   setView(root, "Volume " + num);
   var offset = parseInt(params.get("offset") || "0", 10) || 0;
   var limit = 100;
-  Promise.all([
-    apiSoft("/api/volumes"),
-    api("/api/volumes/" + escId(num) + "/entries?limit=" + limit + "&offset=" + offset)
-  ]).then(function (res) {
-    var vols = asArray(res[0], ["volumes", "results"]).map(normVolume);
+  var pagePath = "/api/volumes/" + escId(num) + "/entries?limit=" + limit + "&offset=" + offset;
+  /* Instant paint: this page's snapshot renders at once; the fresh
+     page swaps in only while the reader has not scrolled or touched
+     a field, and only when it actually differs. */
+  var rendered = false;
+  var touched = false;
+  var onScrollV = function () { if (window.scrollY > 8) touched = true; };
+  window.addEventListener("scroll", onScrollV, { passive: true });
+  root.addEventListener("focusin", function () { touched = true; });
+  function renderPage(volsData, pageData) {
+    var vols = asArray(volsData, ["volumes", "results"]).map(normVolume);
     var v = vols.filter(function (x) { return String(x.number) === String(num); })[0];
     if (v) h.textContent = "Volume " + v.number + ": " + v.title;
-    var data = res[1];
+    var data = pageData;
     var items = asArray(data, ["entries", "items", "results"]);
     var total = (data && typeof data === "object" && data.total != null) ? data.total : null;
     status.remove();
     list.innerHTML = "";
+    pager.innerHTML = "";
+    var oldMeta = root.querySelector(".meta-row");
+    if (oldMeta) oldMeta.remove();
+    rendered = true;
     if (!items.length) { list.appendChild(el("li", "empty-note", "No entries in this volume yet.")); return; }
     /* B1: category subheads and the entries inside them follow the
        volume's own list order as the API returns it (sort_order first),
@@ -1112,7 +1364,24 @@ function viewVolume(num, params) {
       var next = el("a", null, "More entries"); next.href = "#/volume/" + num + "?offset=" + (offset + limit); pager.appendChild(next);
     }
     if (total != null) root.insertBefore(el("p", "meta-row", "Showing " + (offset + 1) + " to " + (offset + items.length) + " of " + total), list);
-  }).catch(function (err) { list.innerHTML = ""; status.replaceWith(errorBox("This volume could not be loaded", err, "#/volume/" + num)); });
+  }
+  var snapPage = snapRead(pagePath);
+  if (snapPage) renderPage(snapRead("/api/volumes"), snapPage);
+  Promise.all([
+    apiSoft("/api/volumes"),
+    api(pagePath)
+  ]).then(function (res) {
+    window.removeEventListener("scroll", onScrollV);
+    if (rendered) {
+      if (touched) return;
+      if (snapPage && res[1] && JSON.stringify(res[1]) === JSON.stringify(snapPage)) return;
+    }
+    renderPage(res[0], res[1]);
+  }).catch(function (err) {
+    window.removeEventListener("scroll", onScrollV);
+    if (rendered) return;
+    list.innerHTML = ""; status.replaceWith(errorBox("This volume could not be loaded", err, "#/volume/" + num));
+  });
 }
 
 /* G5: connection group collapse states, remembered per entry and
@@ -1294,10 +1563,20 @@ function monogramInitials(name) {
 function viewEntry(id, params, opts) {
   opts = opts || {};
   var root = el("div");
-  root.appendChild(skeletonEntry());
-  setView(root, "Entry");
-  api("/api/entries/" + escId(id)).then(function (raw) {
-    renderEntry(root, normEntry(raw), params, opts.restoreY != null ? opts.restoreY : null);
+  var path = "/api/entries/" + escId(id);
+  var restoreY = opts.restoreY != null ? opts.restoreY : null;
+  /* Instant paint: a snapshot of this entry renders at once, with no
+     skeleton. The fresh payload swaps in only while the reader has
+     not yet scrolled or touched a field; after that, the swap is
+     skipped and the next open uses the fresh data (already stored
+     as the new snapshot by the fetch itself). */
+  var snap = snapRead(path);
+  var rendered = false;
+  var touched = false;
+  var onScroll = function () { if (window.scrollY > 8) touched = true; };
+  window.addEventListener("scroll", onScroll, { passive: true });
+  root.addEventListener("focusin", function () { touched = true; });
+  function afterFirstRender() {
     /* Continue resume (N5): arriving with ?resume=1 restores the
        stored scroll fraction once, after the entry has rendered. The
        fraction itself lives in reading state; the entry payload does
@@ -1314,7 +1593,35 @@ function viewEntry(id, params, opts) {
         });
       });
     }
-  }).catch(function (err) { root.innerHTML = ""; root.appendChild(errorBox("This entry could not be loaded", err, "#/entry/" + escId(id))); });
+  }
+  if (snap) {
+    renderEntry(root, normEntry(snap), params, restoreY);
+    rendered = true;
+  } else {
+    root.appendChild(skeletonEntry());
+  }
+  setView(root, "Entry");
+  if (rendered) afterFirstRender();
+  api(path).then(function (raw) {
+    window.removeEventListener("scroll", onScroll);
+    if (!rendered) {
+      renderEntry(root, normEntry(raw), params, restoreY);
+      rendered = true;
+      afterFirstRender();
+      return;
+    }
+    if (touched) return;
+    /* The fetch already stored its (personal-layer-stripped) shape
+       as the new snapshot; identical means nothing to swap, and a
+       degraded response never overwrote the snapshot at all. */
+    var freshSnap = snapRead(path);
+    if (freshSnap && JSON.stringify(freshSnap) === JSON.stringify(snap)) return;
+    renderEntry(root, normEntry(raw), params, restoreY);
+  }).catch(function (err) {
+    window.removeEventListener("scroll", onScroll);
+    if (rendered) return;
+    root.innerHTML = ""; root.appendChild(errorBox("This entry could not be loaded", err, "#/entry/" + escId(id)));
+  });
   /* Mark as read for the Continue reading rail. Best effort only.
      E10: the read-state POST fires once per fresh entry open, never
      on a scroll restore. */
@@ -1461,6 +1768,44 @@ function renderEntry(root, e, params, restoreY) {
     }
     if (safety.closed) strip.appendChild(el("p", "closed-note", "This entry documents a closed practice. It is included for study and context."));
     root.appendChild(strip);
+  }
+
+  /* M3: arriving from Materials (&from=materials in the hash) pins a
+     Use it for panel directly under the safety strip, above the
+     summary. It is built from this entry's own outgoing used_in and
+     ingredient_of edges, split by the target's volume: XVI targets
+     are workings, XVII targets are formulas. Arriving any other way
+     there is no pin; the same edges appear in their normal place in
+     Connections. A material with no such edges shows its normal
+     entry (M4), so the panel renders only when a group is non-empty. */
+  if (params.get("from") === "materials") {
+    var useWorkings = [], useFormulas = [];
+    (e.edges_out || []).forEach(function (x) {
+      if (x.type !== "used_in" && x.type !== "ingredient_of") return;
+      if (x.volume_number === 16) useWorkings.push(x);
+      else if (x.volume_number === 17) useFormulas.push(x);
+    });
+    if (useWorkings.length || useFormulas.length) {
+      var pin = el("section", "useitfor");
+      pin.setAttribute("aria-label", "Use it for");
+      pin.appendChild(el("h2", null, "Use it for"));
+      function useGroup(label, targets) {
+        if (!targets.length) return;
+        pin.appendChild(el("h3", null, label));
+        pin.appendChild(g1List(targets, function (x) {
+          var a = el("a", "useitfor-row");
+          a.href = "#/entry/" + escId(x.id);
+          a.setAttribute("data-nav-row", "");
+          a.appendChild(el("span", "row-name", x.name));
+          if (x.status === "built") a.appendChild(el("span", "pill pill-built pill-small", "Full entry"));
+          else if (x.status === "catalog") a.appendChild(el("span", "pill pill-catalog pill-small", "Catalog entry"));
+          return a;
+        }, "Show all " + targets.length));
+      }
+      useGroup("Used in workings", useWorkings);
+      useGroup("Used in formulas", useFormulas);
+      root.appendChild(pin);
+    }
   }
 
   /* Context line for entries with no summary yet: where this page sits. */
@@ -1737,7 +2082,9 @@ function renderEntry(root, e, params, restoreY) {
       }
       var pv = el("button", "btn btn-small conn-preview", "Preview");
       pv.type = "button";
-      pv.addEventListener("click", function () { openPreview(item.id, pv); });
+      pv.addEventListener("click", function () {
+        openPreview(item.id, pv, { verb: edgeVerb(item.type, item.dir), context: item.context || "", dir: item.dir });
+      });
       li.appendChild(pv);
       if (item.summary) li.appendChild(el("p", "conn-context", item.summary));
       if (item.context) {
@@ -1881,6 +2228,75 @@ function flushPendingNoteDeletes() {
     delete pendingNoteDeletes[id];
     window.clearTimeout(p.timer);
     performNoteDelete(id).catch(function () { /* view is gone; nothing to restore into */ });
+  });
+}
+
+/* T-13: the server's own reason, verbatim, whenever the API sent one;
+   the caller's generic line is only the fallback. */
+function serverReason(err, fallback) {
+  return err && err.fromServer ? err.serverMessage : fallback;
+}
+
+/* G1 collapse law, shared by the Pass B grouped lists (intention
+   sections, journal months, favorites volumes, Use it for groups):
+   6 or fewer rows rest expanded with no toggle; 7 or more show the
+   first 6 with a "Show all N" button (or the caller's labelled
+   variant) that reads "Show fewer" while open. */
+function g1List(items, renderItem, showAllLabel) {
+  var wrap = el("div", "g1-list");
+  var list = el("ul", "card-list");
+  var open = items.length <= 6;
+  var btn = null;
+  function paint() {
+    list.innerHTML = "";
+    var shown = open ? items : items.slice(0, 6);
+    shown.forEach(function (it) {
+      var li = el("li");
+      li.appendChild(renderItem(it));
+      list.appendChild(li);
+    });
+    if (btn) btn.textContent = open ? "Show fewer" : showAllLabel;
+  }
+  if (items.length > 6) {
+    btn = el("button", "btn btn-quiet group-show-all");
+    btn.type = "button";
+    btn.addEventListener("click", function () { open = !open; paint(); });
+  }
+  wrap.appendChild(list);
+  if (btn) wrap.appendChild(btn);
+  paint();
+  return wrap;
+}
+
+/* T-16a held deletes for the surfaces Pass B rebuilds (favorites,
+   collection items): the row leaves the UI at once, the DELETE is
+   sent only when the 5 second Undo window lapses, and route() flushes
+   whatever is still held when the reader navigates away. Undo cancels
+   the request entirely; the caller repaints its surface. */
+var heldDeletes = {};
+function holdDelete(key, perform, hooks) {
+  var pending = { timer: null, perform: perform };
+  heldDeletes[key] = pending;
+  pending.timer = window.setTimeout(function () {
+    delete heldDeletes[key];
+    perform().catch(function (err) { if (hooks.onFail) hooks.onFail(err); });
+  }, 5000);
+  toast(hooks.toastText, {
+    actionLabel: "Undo",
+    duration: 5000,
+    onAction: function () {
+      window.clearTimeout(pending.timer);
+      delete heldDeletes[key];
+      if (hooks.onUndo) hooks.onUndo();
+    }
+  });
+}
+function flushHeldDeletes() {
+  Object.keys(heldDeletes).forEach(function (key) {
+    var p = heldDeletes[key];
+    delete heldDeletes[key];
+    window.clearTimeout(p.timer);
+    p.perform().catch(function () { /* view is gone; nothing to restore into */ });
   });
 }
 
@@ -2597,7 +3013,7 @@ function viewSearch(params, opts) {
       });
       renderGroups();
     });
-    apiSoft("/api/facets").then(function (f) {
+    snapFirst("/api/facets", function (f) {
       if (!f) return;
       [["intention", f.intentions], ["element", f.elements], ["planet", f.planets]].forEach(function (pair) {
         optionLists[pair[0]] = asArray(pair[1]).map(function (v) {
@@ -2967,74 +3383,392 @@ function renderSuggest(box, data, input) {
 }
 
 /* ---------- views: intentions and materials ---------- */
+/* I1: intentions are grouped by family on the index. The family
+   assignment is editorial, not data: a keyword map over the intention
+   name, checked in the family order below, with anything unmapped
+   falling to Other. Edit INTENTION_FAMILY_KEYS to reassign a family;
+   the counts themselves come from /api/intentions. */
+var INTENTION_FAMILY_ORDER = ["Protection & Banishing", "Healing", "Love", "Prosperity & Work", "Luck", "Dreams & Divination", "Home & Hearth", "Travel", "Justice", "Other"];
+var INTENTION_FAMILY_KEYS = [
+  ["Protection & Banishing", /protect|banish|cleans|ward|shield|curse|hex|bind|exorcis|uncross|revers/],
+  ["Healing", /heal|health|recover|pain|illness|wellness|soothe/],
+  ["Love", /love|romance|attract|desire|passion|friend|reconcil|sweeten/],
+  ["Prosperity & Work", /prosper|money|wealth|abundan|success|work|career|business|job|debt|employ/],
+  ["Luck", /luck|fortune|chance|gambl/],
+  ["Dreams & Divination", /dream|divin|scry|omen|prophe|vision|psychic|intuition|sleep/],
+  ["Home & Hearth", /home|hearth|house|family|fertil|garden|ancestor/],
+  ["Travel", /travel|journey|road|voyage|passage/],
+  ["Justice", /justice|truth|court|legal|law/]
+];
+function intentionFamily(name) {
+  var n = String(name || "").toLowerCase();
+  for (var i = 0; i < INTENTION_FAMILY_KEYS.length; i++) {
+    if (INTENTION_FAMILY_KEYS[i][1].test(n)) return INTENTION_FAMILY_KEYS[i][0];
+  }
+  return "Other";
+}
+
 function viewIntentions() {
   var root = el("div");
   root.appendChild(el("h1", null, "Start from an intention"));
   root.appendChild(el("p", "measure", "Say what you want the working to do. Each intention gathers the workings, materials, and timing that serve it."));
-  var list = el("ul", "card-list"); list.appendChild(el("li", "loading", "Loading intentions..."));
-  root.appendChild(list); setView(root, "Intentions");
+  /* T-2: intention rows are navigation rows; the first tap acts. */
+  root.addEventListener("pointerdown", function (ev) {
+    var t = ev.target.closest ? ev.target.closest("[data-nav-row]") : null;
+    if (t) ev.preventDefault();
+  });
+  var filterWrap = el("div", "filter-wrap");
+  var filter = el("input", "filter-input");
+  filter.type = "search";
+  filter.placeholder = "Filter intentions by name";
+  filter.setAttribute("aria-label", "Filter intentions by name");
+  filterWrap.appendChild(filter);
+  root.appendChild(filterWrap);
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Loading intentions..."));
+  root.appendChild(wrap);
+  setView(root, "Intentions");
   api("/api/intentions").then(function (data) {
-    var items = asArray(data, ["intentions", "results"]);
-    list.innerHTML = "";
+    var items = asArray(data, ["intentions", "results"]).map(function (it) {
+      if (typeof it === "string") return { name: it, count: null };
+      var name = it.intention || it.name || it.title || "";
+      return { name: name, count: it.count != null ? it.count : null };
+    }).filter(function (it) { return !!it.name; });
+    wrap.innerHTML = "";
     if (!items.length) {
-      var emptyLi = el("li");
-      emptyLi.appendChild(indexBuildingBlock("The intention index is still being built, so no intentions are gathered here yet. The book itself is open: browse it by volume, or search for what you need."));
-      list.appendChild(emptyLi);
+      wrap.appendChild(indexBuildingBlock("The intention index is still being built, so no intentions are gathered here yet. The book itself is open: browse it by volume, or search for what you need."));
       return;
     }
+    /* I1/I2: families in the fixed order, all expanded, A-Z within a
+       family. The count badge counts every entry serving the
+       intention, full and catalog combined; this index is the one
+       place a combined count is allowed, because the intention page
+       breaks the same total out (I3). */
+    var byFamily = {};
     items.forEach(function (it) {
-      var name = typeof it === "string" ? it : (it.name || it.intention || it.title || "");
-      if (!name) return;
-      var li = el("li"); var card = el("article", "card");
-      var h = el("h3"); var a = el("a", null, titleCase(name)); a.href = "#/intention/" + encodeURIComponent(name); h.appendChild(a); card.appendChild(h);
-      if (it.count != null) card.appendChild(el("p", "meta-row", it.count + " entries serve this intention"));
-      if (it.description) card.appendChild(el("p", "summary", it.description));
-      li.appendChild(card); list.appendChild(li);
+      var f = intentionFamily(it.name);
+      (byFamily[f] = byFamily[f] || []).push(it);
     });
-  }).catch(function (err) { list.innerHTML = ""; list.appendChild(errorBox("Intentions could not be loaded", err, "#/intentions")); });
+    var sections = [];
+    INTENTION_FAMILY_ORDER.forEach(function (fam) {
+      var rows = byFamily[fam];
+      if (!rows || !rows.length) return;
+      rows.sort(function (a, b) { return a.name.localeCompare(b.name); });
+      var sec = el("section", "intention-family");
+      sec.appendChild(el("h2", null, fam));
+      var ul = el("ul", "row-list");
+      rows.forEach(function (it) {
+        var li = el("li");
+        var a = el("a", "intention-row");
+        a.href = "#/intention/" + encodeURIComponent(it.name);
+        a.setAttribute("data-nav-row", "");
+        a.appendChild(el("span", "row-name", titleCase(it.name)));
+        if (it.count != null) a.appendChild(el("span", "count-badge", String(it.count)));
+        li.appendChild(a);
+        ul.appendChild(li);
+        sec._rows = sec._rows || [];
+        sec._rows.push({ li: li, name: it.name.toLowerCase() });
+      });
+      sec.appendChild(ul);
+      wrap.appendChild(sec);
+      sections.push(sec);
+    });
+    var zero = el("div", "intention-zero");
+    zero.hidden = true;
+    var zeroLine = el("p", "empty-note", "");
+    zero.appendChild(zeroLine);
+    var zeroBtn = el("button", "btn", "Search the whole book instead");
+    zeroBtn.type = "button";
+    zeroBtn.addEventListener("click", function () {
+      location.hash = "#/search?q=" + encodeURIComponent(filter.value.trim());
+    });
+    zero.appendChild(zeroBtn);
+    wrap.appendChild(zero);
+    filter.addEventListener("input", function () {
+      var q = filter.value.trim().toLowerCase();
+      var anyVisible = false;
+      sections.forEach(function (sec) {
+        var secVisible = false;
+        sec._rows.forEach(function (r) {
+          var show = !q || r.name.indexOf(q) >= 0;
+          r.li.hidden = !show;
+          if (show) secVisible = true;
+        });
+        sec.hidden = !secVisible;
+        if (secVisible) anyVisible = true;
+      });
+      zero.hidden = anyVisible;
+      if (!anyVisible) zeroLine.textContent = "No intentions match '" + filter.value.trim() + "'.";
+    });
+  }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("Intentions could not be loaded", err, "#/intentions")); });
 }
+
+/* I3: the intention page is a curated index, not a search dump. Its
+   entries come from /api/search with the intention filter and the
+   server's connected sort, so full entries arrive in degree order
+   (the frozen summary payload carries no degree field of its own);
+   catalog entries are then re-sorted A-Z behind them. Merged
+   (duplicate) entries are filtered out, as everywhere in the book. */
+var INTENTION_SECTIONS = [
+  { label: "Workings", volumes: [16] },
+  { label: "Formulas", volumes: [17] },
+  { label: "Plants", volumes: [3] },
+  { label: "Crystals & Minerals", volumes: [4] },
+  { label: "Colors & Timing", volumes: [6, 7, 11] },
+  { label: "Deities & Spirits", volumes: [2, 18] },
+  { label: "Other materials", volumes: null }
+];
 function viewIntention(name) {
-  var p = new URLSearchParams(); p.set("intention", name);
-  viewSearch(p);
-  document.title = "Intention: " + name + " | The Ultimate Book of Shadows";
-  var h1 = appRoot.querySelector("h1"); if (h1) h1.textContent = "Intention: " + titleCase(name);
+  var root = el("div");
+  root.appendChild(el("h1", null, titleCase(name)));
+  var countsLine = el("p", "intention-counts", "");
+  root.appendChild(countsLine);
+  root.appendChild(el("p", "measure", "Everything in the book that serves " + name + "."));
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Gathering what serves this intention..."));
+  root.appendChild(wrap);
+  setView(root, "Intention: " + titleCase(name));
+  var collected = [];
+  function page(offset) {
+    var p = new URLSearchParams();
+    p.set("intention", name); p.set("sort", "connected"); p.set("limit", "200"); p.set("offset", String(offset));
+    return api("/api/search?" + p.toString()).then(function (d) {
+      var rows = asArray(d, ["results"]);
+      collected = collected.concat(rows);
+      if (rows.length === 200 && collected.length < (d.total || 0)) return page(offset + 200);
+      return collected;
+    });
+  }
+  page(0).then(function (rows) {
+    var entries = rows.map(normEntry).filter(function (e) { return e && e.status !== "duplicate"; });
+    var full = entries.filter(function (e) { return e.status === "built"; });
+    var catalog = entries.filter(function (e) { return e.status === "catalog"; });
+    function noun(n, sing, plur) { return n + " " + (n === 1 ? sing : plur); }
+    countsLine.textContent = noun(full.length, "full entry", "full entries") + " \u00B7 " + noun(catalog.length, "catalog entry", "catalog entries");
+    wrap.innerHTML = "";
+    if (!entries.length) {
+      wrap.appendChild(el("p", "empty-note", "No entries serve this intention yet."));
+      var sb = el("button", "btn", "Search the whole book instead"); sb.type = "button";
+      sb.addEventListener("click", function () { location.hash = "#/search?q=" + encodeURIComponent(name); });
+      wrap.appendChild(sb);
+      return;
+    }
+    var claimed = {};
+    INTENTION_SECTIONS.forEach(function (secDef) {
+      var inSection = entries.filter(function (e) {
+        if (claimed[e.id]) return false;
+        var hit = secDef.volumes ? secDef.volumes.indexOf(e.volume_number) >= 0 : true;
+        if (hit) claimed[e.id] = true;
+        return hit;
+      });
+      if (!inSection.length) return;
+      var fullFirst = inSection.filter(function (e) { return e.status === "built"; });
+      var catAZ = inSection.filter(function (e) { return e.status !== "built"; })
+        .sort(function (a, b) { return a.name.localeCompare(b.name); });
+      var ordered = fullFirst.concat(catAZ);
+      var sec = el("section", "intention-section");
+      var head = el("h2", "section-head");
+      head.appendChild(el("span", null, secDef.label));
+      head.appendChild(el("span", "count-badge", String(ordered.length)));
+      sec.appendChild(head);
+      sec.appendChild(g1List(ordered, function (e) {
+        var card = entryCard(e, { oneLine: true });
+        var a = card.querySelector("a[data-preview]");
+        if (a) a.href = "#/entry/" + escId(e.id) + "?via=intention:" + encodeURIComponent(name);
+        return card;
+      }, "Show all " + ordered.length));
+      wrap.appendChild(sec);
+    });
+  }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("This intention could not be loaded", err, "#/intention/" + encodeURIComponent(name))); });
 }
-function viewMaterials() {
+/* M1: the Materials door is a class picker. Class membership is
+   derived, and the derivation is documented here because the frozen
+   payloads carry no material-class field:
+     Herb          = Volume III entries (plants)
+     Stone         = Volume IV entries whose category does not say metal
+     Color & Candle = Volume VI entries
+     Day           = the facets payload's day values, when it carries any
+     Moon Phase    = the facets payload's moon values, when it carries any
+     Food & Kitchen = Volume XVII entries in food or kitchen categories
+                      (category text matching tea, brew, food, kitchen,
+                      cook, feast, or honey), plus Volume III edibles if
+                      a category ever types them (none do today)
+     Metal         = Volume IV entries whose category says metal
+     Animal        = Volume IX entries
+     Symbol        = Volume XII entries
+   A class renders only when it has items in the data (M4: an empty
+   class state cannot occur). Volume lists are fetched whole (paged
+   at the API's 200 cap) and cached per volume, so a tile's count is
+   exactly the length of the list it opens; merged (duplicate)
+   entries are filtered out, as everywhere in the book. */
+var MATERIAL_CLASSES = [
+  { key: "herb", label: "Herb", volume: 3 },
+  { key: "stone", label: "Stone", volume: 4, excludeCategory: /metal/i },
+  { key: "color-candle", label: "Color & Candle", volume: 6 },
+  { key: "day", label: "Day", facetKeys: ["days", "weekdays"] },
+  { key: "moon-phase", label: "Moon Phase", facetKeys: ["moon_phases", "moons", "moonPhases"] },
+  { key: "food-kitchen", label: "Food & Kitchen", volume: 17, category: /tea|brew|food|kitchen|cook|feast|honey/i },
+  { key: "metal", label: "Metal", volume: 4, category: /metal/i },
+  { key: "animal", label: "Animal", volume: 9 },
+  { key: "symbol", label: "Symbol", volume: 12 }
+];
+function materialClass(key) {
+  return MATERIAL_CLASSES.filter(function (c) { return c.key === key; })[0] || null;
+}
+var volumeEntriesCache = {};
+function fetchVolumeEntries(vol) {
+  if (volumeEntriesCache[vol]) return volumeEntriesCache[vol];
+  var collected = [];
+  function page(offset) {
+    var p = new URLSearchParams();
+    p.set("volume", String(vol)); p.set("sort", "az"); p.set("limit", "200"); p.set("offset", String(offset));
+    return api("/api/search?" + p.toString()).then(function (d) {
+      var rows = asArray(d, ["results"]);
+      collected = collected.concat(rows);
+      if (rows.length === 200 && collected.length < (d.total || 0)) return page(offset + 200);
+      return collected.map(normEntry).filter(function (e) { return e && e.status !== "duplicate"; });
+    });
+  }
+  volumeEntriesCache[vol] = page(0);
+  return volumeEntriesCache[vol];
+}
+function classEntries(cls) {
+  return fetchVolumeEntries(cls.volume).then(function (entries) {
+    return entries.filter(function (e) {
+      if (cls.category) return cls.category.test(e.category || "");
+      if (cls.excludeCategory) return !cls.excludeCategory.test(e.category || "");
+      return true;
+    });
+  });
+}
+function facetValues(f, keys) {
+  if (!f) return [];
+  for (var i = 0; i < keys.length; i++) {
+    var v = f[keys[i]];
+    if (Array.isArray(v) && v.length) {
+      return v.map(function (item) {
+        if (typeof item === "string") return { value: item, count: null };
+        return { value: item.value || item.name || "", count: item.count != null ? item.count : null };
+      }).filter(function (x) { return !!x.value; });
+    }
+  }
+  return [];
+}
+
+function viewMaterials(classKey) {
+  if (classKey) return viewMaterialClass(classKey);
   var root = el("div");
   root.appendChild(el("h1", null, "Start from a material"));
-  root.appendChild(el("p", "measure", "Begin with what is in your hands. Pick a material, element, or planet, and see what it is for and what it pairs with."));
-  var status = el("p", "loading", "Gathering materials...");
-  root.appendChild(status); setView(root, "Materials");
-  apiSoft("/api/facets").then(function (f) {
-    status.remove();
-    if (!f) { root.appendChild(errorBox("Materials could not be loaded", null, "#/materials")); return; }
-    var groups = [
-      { title: "Materials", items: asArray(f.materials) },
-      { title: "Plants, stones, and things", items: asArray(f.things || f.ingredients) },
-      { title: "Elements", items: asArray(f.elements), param: "element" },
-      { title: "Planets", items: asArray(f.planets), param: "planet" },
-      { title: "Colors", items: asArray(f.colors) },
-      { title: "Moon phases", items: asArray(f.moon_phases || f.moons) }
-    ];
-    var shown = false;
-    groups.forEach(function (g) {
-      if (!g.items.length) return;
-      shown = true;
-      root.appendChild(el("h2", null, g.title));
-      var row = el("p");
-      g.items.forEach(function (item) {
-        var name = typeof item === "string" ? item : (item.name || item.title || "");
-        if (!name) return;
-        var a = el("a", "tag", name + (item.count != null ? " (" + item.count + ")" : ""));
-        if (item.id && item.entry_id == null && g.title === "Materials") a.href = "#/search?q=" + encodeURIComponent(name);
-        else if (g.param) { var p = new URLSearchParams(); p.set(g.param, name); a.href = "#/search?" + p.toString(); }
-        else a.href = "#/search?q=" + encodeURIComponent(name);
-        row.appendChild(a); row.appendChild(document.createTextNode(" "));
-      });
-      root.appendChild(row);
-    });
-    if (!shown) root.appendChild(indexBuildingBlock("The material index is still being built, so nothing is gathered here yet. The book itself is open: browse it by volume, or search for the name of what you have."));
+  root.appendChild(el("p", "measure", "Begin with what is in your hands. Pick a kind of material, then the thing itself, and see what it is used in."));
+  root.addEventListener("pointerdown", function (ev) {
+    var t = ev.target.closest ? ev.target.closest("[data-nav-row]") : null;
+    if (t) ev.preventDefault();
   });
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Gathering materials..."));
+  root.appendChild(wrap);
+  setView(root, "Materials");
+  var jobs = MATERIAL_CLASSES.map(function (cls) {
+    if (cls.facetKeys) {
+      return apiSoft("/api/facets").then(function (f) {
+        var vals = facetValues(f, cls.facetKeys);
+        return vals.length ? { cls: cls, count: vals.length, values: vals } : null;
+      });
+    }
+    return classEntries(cls).then(function (entries) {
+      return entries.length ? { cls: cls, count: entries.length } : null;
+    }).catch(function () { return null; });
+  });
+  Promise.all(jobs).then(function (found) {
+    var present = found.filter(Boolean);
+    wrap.innerHTML = "";
+    if (!present.length) {
+      wrap.appendChild(indexBuildingBlock("The material index is still being built, so nothing is gathered here yet. The book itself is open: browse it by volume, or search for the name of what you have."));
+      return;
+    }
+    var grid = el("div", "material-tiles");
+    present.forEach(function (p) {
+      var a = el("a", "material-tile");
+      a.href = "#/materials/" + p.cls.key;
+      a.setAttribute("data-nav-row", "");
+      a.appendChild(el("span", "material-tile-name", p.cls.label));
+      a.appendChild(el("span", "material-tile-count", p.count + (p.count === 1 ? " item" : " items")));
+      grid.appendChild(a);
+    });
+    wrap.appendChild(grid);
+  });
+}
+
+function viewMaterialClass(classKey) {
+  var cls = materialClass(classKey);
+  var root = el("div");
+  var back = el("a", "btn btn-quiet", "All material classes");
+  back.href = "#/materials";
+  root.appendChild(back);
+  root.appendChild(el("h1", null, cls ? cls.label : "Materials"));
+  root.addEventListener("pointerdown", function (ev) {
+    var t = ev.target.closest ? ev.target.closest("[data-nav-row]") : null;
+    if (t) ev.preventDefault();
+  });
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Gathering..."));
+  root.appendChild(wrap);
+  setView(root, cls ? cls.label + " materials" : "Materials");
+  if (!cls) {
+    wrap.innerHTML = "";
+    wrap.appendChild(el("p", "empty-note", "That kind of material is not in the book."));
+    return;
+  }
+  if (cls.facetKeys) {
+    /* Facet-value classes (Day, Moon Phase): the list is the facet
+       values themselves. The frozen search has no day or moon facet
+       parameter, so a value opens a text search for that value;
+       that is the filtered search the frozen API can honestly run. */
+    apiSoft("/api/facets").then(function (f) {
+      var vals = facetValues(f, cls.facetKeys);
+      wrap.innerHTML = "";
+      if (!vals.length) { wrap.appendChild(el("p", "empty-note", "Nothing is gathered here yet.")); return; }
+      var ul = el("ul", "row-list");
+      vals.forEach(function (v) {
+        var li = el("li");
+        var a = el("a", "material-row");
+        a.href = "#/search?q=" + encodeURIComponent(v.value);
+        a.setAttribute("data-nav-row", "");
+        a.appendChild(el("span", "row-name", v.value));
+        if (v.count != null) a.appendChild(el("span", "count-badge", String(v.count)));
+        li.appendChild(a);
+        ul.appendChild(li);
+      });
+      wrap.appendChild(ul);
+    });
+    return;
+  }
+  classEntries(cls).then(function (entries) {
+    wrap.innerHTML = "";
+    if (!entries.length) {
+      wrap.appendChild(el("p", "empty-note", "Nothing is gathered here yet."));
+      return;
+    }
+    /* M2: the class list is A-Z. The use-count badge ("in N
+       workings") is omitted: the frozen list payload (entrySummary)
+       carries no edges, and the brief forbids fetching per item to
+       invent it. Zero-use rows therefore read exactly like used
+       ones, which the same rule blesses. */
+    var sorted = entries.slice().sort(function (a, b) { return a.name.localeCompare(b.name); });
+    var ul = el("ul", "row-list");
+    sorted.forEach(function (e) {
+      var li = el("li");
+      var a = el("a", "material-row");
+      a.href = "#/entry/" + escId(e.id) + "?from=materials";
+      a.setAttribute("data-nav-row", "");
+      a.appendChild(el("span", "row-name", e.name));
+      if (e.status === "built") a.appendChild(el("span", "pill pill-built pill-small", "Full entry"));
+      else if (e.status === "catalog") a.appendChild(el("span", "pill pill-catalog pill-small", "Catalog entry"));
+      li.appendChild(a);
+      ul.appendChild(li);
+    });
+    wrap.appendChild(ul);
+  }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("This material class could not be loaded", err, "#/materials/" + classKey)); });
 }
 
 /* ---------- views: connections map (route stays #/atlas/) ---------- */
@@ -3526,7 +4260,9 @@ function viewAtlas(id, params) {
       if (node.hub) li.appendChild(el("span", "claim-note", " \u00B7 " + (node.degree != null ? node.degree : "many") + " connections"));
       var pv = el("button", "btn btn-small conn-preview", "Preview");
       pv.type = "button";
-      pv.addEventListener("click", function () { openPreview(nid, pv); });
+      pv.addEventListener("click", function () {
+        openPreview(nid, pv, { verb: edgeVerb(key.split("|")[0], dir), context: ctx || "", dir: dir });
+      });
       li.appendChild(pv);
       if (node.summary) li.appendChild(el("p", "conn-context", node.summary));
       var ctx = m.treeContext[nid] || "";
@@ -3663,7 +4399,11 @@ function viewAtlas(id, params) {
     main.setAttribute("aria-label", "Preview " + node.name);
     main.appendChild(pillIcon(node));
     main.appendChild(el("span", "cmap-pill-name", node.name));
-    main.addEventListener("click", function () { openPreview(nid, main, { cmap: true }); });
+    main.addEventListener("click", function () {
+      var k = model.treeKey[nid] || "see_also|out";
+      var kd = k.split("|");
+      openPreview(nid, main, { cmap: true, verb: edgeVerb(kd[0], kd[1]), context: model.treeContext[nid] || "", dir: kd[1] });
+    });
     pill.appendChild(main);
     /* Branch expansion stops one level past the seed's neighbours,
        so only depth-1 pills carry the +N badge. */
@@ -3816,37 +4556,129 @@ function viewAtlas(id, params) {
 
 
 /* ---------- views: favorites ---------- */
+/* N2 + T-16a: removing a favorite is instant in the UI with a 5
+   second Undo in the toast; the DELETE is held for the window and
+   flushed at once if the reader navigates away. */
+var pendingFavoriteDeletes = {};
+function performFavoriteDelete(id) {
+  return api("/api/me/favorites/" + escId(id), { method: "DELETE" });
+}
+function flushPendingFavoriteDeletes() {
+  Object.keys(pendingFavoriteDeletes).forEach(function (id) {
+    var p = pendingFavoriteDeletes[id];
+    delete pendingFavoriteDeletes[id];
+    window.clearTimeout(p.timer);
+    performFavoriteDelete(id).catch(function () { /* view is gone; nothing to restore into */ });
+  });
+}
+
 function viewFavorites() {
   var root = el("div");
   root.appendChild(el("p", "my-kicker", "My layer"));
   root.appendChild(el("h1", null, "My favorites"));
-  root.appendChild(el("p", "measure", "Entries you saved for quick return. Only you see this list."));
-  var list = el("ul", "card-list"); list.appendChild(el("li", "loading", "Loading favorites..."));
-  root.appendChild(list); setView(root, "Favorites");
-  api("/api/me/favorites").then(function (data) {
-    var items = asArray(data, ["favorites", "entries", "results"]);
-    list.innerHTML = "";
-    if (!items.length) { list.appendChild(el("li", "empty-note", "No favorites yet. Open any entry and choose Save as favorite.")); return; }
-    items.forEach(function (raw) {
-      var e = normEntry(raw.entry || raw);
-      var li = el("li");
-      var remove = el("button", "btn btn-small btn-danger", "Remove"); remove.type = "button";
-      remove.addEventListener("click", function () {
-        api("/api/me/favorites/" + escId(e.id), { method: "DELETE" }).then(function () { toast("Removed from favorites."); viewFavorites(); })
-          .catch(function () { toast("That favorite could not be removed."); });
+  root.appendChild(el("p", "measure", "Entries you saved for quick return, grouped by volume. Only you see this list."));
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Loading favorites..."));
+  root.appendChild(wrap);
+  setView(root, "Favorites");
+  Promise.all([api("/api/me/favorites"), getVolumes()]).then(function (res) {
+    var data = res[0], vols = res[1] || [];
+    var volTitles = {};
+    vols.forEach(function (v) { volTitles[v.number] = v.title; });
+    var items = asArray(data, ["favorites", "entries", "results"])
+      .map(function (raw) { return normEntry(raw.entry || raw); })
+      .filter(function (e) { return e && e.id; });
+    wrap.innerHTML = "";
+    if (!items.length) {
+      wrap.appendChild(el("p", "empty-note", "No favorites yet. Open any entry and choose Save as favorite."));
+      var browse = el("a", "btn", "Browse by volume"); browse.href = "#/browse";
+      wrap.appendChild(browse);
+      return;
+    }
+    var listBox = el("div");
+    /* N2: search-within appears only once the list is long enough to
+       need it (10 or more favorites). */
+    if (items.length >= 10) {
+      var filterWrap = el("div", "filter-wrap");
+      var filter = el("input", "filter-input");
+      filter.type = "search";
+      filter.placeholder = "Search within favorites";
+      filter.setAttribute("aria-label", "Search within favorites");
+      filter.addEventListener("input", function () { paint(filter.value.trim().toLowerCase()); });
+      filterWrap.appendChild(filter);
+      wrap.appendChild(filterWrap);
+    }
+    wrap.appendChild(listBox);
+    function paint(q) {
+      listBox.innerHTML = "";
+      var shown = q ? items.filter(function (e) { return e.name.toLowerCase().indexOf(q) >= 0; }) : items;
+      if (!shown.length) {
+        listBox.appendChild(el("p", "empty-note", "No favorites match that search."));
+        return;
+      }
+      var byVol = {}, order = [];
+      shown.forEach(function (e) {
+        var v = e.volume_number != null ? e.volume_number : 0;
+        if (!byVol[v]) { byVol[v] = []; order.push(v); }
+        byVol[v].push(e);
       });
-      li.appendChild(entryCard(e, { extra: remove }));
-      list.appendChild(li);
-    });
-  }).catch(function (err) { list.innerHTML = ""; list.appendChild(errorBox("Favorites could not be loaded", err, "#/favorites")); });
+      order.sort(function (a, b) { return a - b; });
+      order.forEach(function (v) {
+        var group = byVol[v].slice().sort(function (a, b) { return a.name.localeCompare(b.name); });
+        var sec = el("section", "fav-group");
+        var head = el("h2", "section-head");
+        head.appendChild(el("span", null, v ? "Volume " + toRoman(v) + (volTitles[v] ? " \u00B7 " + volTitles[v] : "") : "Elsewhere in the book"));
+        head.appendChild(el("span", "count-badge", String(group.length)));
+        sec.appendChild(head);
+        sec.appendChild(g1List(group, function (e) {
+          var remove = el("button", "btn btn-small btn-danger", "Remove"); remove.type = "button";
+          remove.addEventListener("click", function () {
+            var li = remove.closest("li");
+            var sec = remove.closest("section");
+            var badge = sec ? sec.querySelector(".count-badge") : null;
+            if (li) li.remove();
+            /* G2: the group badge keeps counting what is actually
+               listed after the removal. */
+            if (badge) badge.textContent = String(Math.max(0, parseInt(badge.textContent, 10) - 1));
+            var pending = { timer: null };
+            pendingFavoriteDeletes[e.id] = pending;
+            pending.timer = window.setTimeout(function () {
+              delete pendingFavoriteDeletes[e.id];
+              performFavoriteDelete(e.id).catch(function (err) {
+                toast(serverReason(err, "That favorite could not be removed."));
+                if ((location.hash || "").indexOf("#/favorites") === 0) viewFavorites();
+              });
+            }, 5000);
+            toast("Removed from favorites.", {
+              actionLabel: "Undo",
+              duration: 5000,
+              onAction: function () {
+                window.clearTimeout(pending.timer);
+                delete pendingFavoriteDeletes[e.id];
+                if ((location.hash || "").indexOf("#/favorites") === 0) viewFavorites();
+              }
+            });
+          });
+          return entryCard(e, { extra: remove });
+        }, "Show all " + group.length));
+        listBox.appendChild(sec);
+      });
+    }
+    paint("");
+  }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("Favorites could not be loaded", err, "#/favorites")); });
 }
 
 /* ---------- views: collections ---------- */
+/* N3: the collections surface is a list page plus a page per
+   collection. The list sorts most recently modified first; the
+   frozen payload carries no updated_at for collections (nor any
+   item timestamp to derive one from), so the sort falls back to
+   created_at descending, which is also the API's own order. */
 function viewCollections(params) {
   var root = el("div");
   root.appendChild(el("p", "my-kicker", "My layer"));
   root.appendChild(el("h1", null, "My collections"));
-  root.appendChild(el("p", "measure", "Groups you build yourself: a working in progress, a season, a study list. Reorder items with the up and down buttons."));
+  root.appendChild(el("p", "measure", "Groups you build yourself: a working in progress, a season, a study list. Open one to read it in order or reorder it."));
   var createForm = el("form", "form-grid");
   var lab = el("label", "field", "Name a new collection");
   var inp = el("input"); inp.type = "text"; inp.name = "name"; inp.required = true; inp.placeholder = "For example: Protection working, shopping list";
@@ -3859,178 +4691,540 @@ function viewCollections(params) {
     ev.preventDefault();
     api("/api/me/collections", { method: "POST", body: { name: inp.value, description: inp2.value } })
       .then(function () { toast("Collection created."); viewCollections(params); })
-      .catch(function () { toast("That collection could not be created."); });
+      .catch(function (err) { toast(serverReason(err, "That collection could not be created.")); });
   });
   root.appendChild(createForm);
   var wrap = el("div"); wrap.appendChild(el("p", "loading", "Loading collections...")); root.appendChild(wrap);
   setView(root, "Collections");
   api("/api/me/collections").then(function (data) {
-    var cols = asArray(data, ["collections", "results"]);
+    var cols = asArray(data, ["collections", "results"]).slice()
+      .sort(function (a, b) { return String(b.created_at || "").localeCompare(String(a.created_at || "")); });
     wrap.innerHTML = "";
     if (!cols.length) { wrap.appendChild(el("p", "empty-note", "No collections yet. Create your first one above.")); return; }
-    cols.forEach(function (c) { wrap.appendChild(renderCollection(c, params)); });
+    var ul = el("ul", "row-list");
+    cols.forEach(function (c) {
+      var li = el("li");
+      var a = el("a", "collection-row");
+      a.href = "#/collection/" + c.id;
+      a.setAttribute("data-nav-row", "");
+      var main = el("span", "mine-row-main");
+      main.appendChild(el("span", "mine-row-title", c.name || "Collection"));
+      if (c.description) main.appendChild(el("span", "mine-row-desc", c.description));
+      a.appendChild(main);
+      if (c.item_count != null) a.appendChild(el("span", "count-badge", String(c.item_count)));
+      li.appendChild(a);
+      ul.appendChild(li);
+    });
+    wrap.appendChild(ul);
   }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("Collections could not be loaded", err, "#/collections")); });
 }
-function renderCollection(c, params) {
-  var sec = el("section", "my-layer");
-  sec.appendChild(el("h2", null, c.name || "Collection"));
-  if (c.description) sec.appendChild(el("p", null, c.description));
-  var items = asArray(c.items || c.entries, ["items", "entries"]);
-  items = items.slice().sort(function (a, b) { return (a.position || 0) - (b.position || 0); });
-  var list = el("ul", "card-list");
-  function reload() { viewCollections(params); }
-  items.forEach(function (item, idx) {
-    var e = normEntry(item.entry || item);
-    var controls = el("div", "my-actions");
-    var up = el("button", "btn btn-small", "Move up"); up.type = "button"; up.disabled = idx === 0;
-    var down = el("button", "btn btn-small", "Move down"); down.type = "button"; down.disabled = idx === items.length - 1;
-    var rm = el("button", "btn btn-small btn-danger", "Remove"); rm.type = "button";
-    function reorder(newIdx) {
-      var ids = items.map(function (x) { return (x.entry || x).id; });
-      var moved = ids.splice(idx, 1)[0]; ids.splice(newIdx, 0, moved);
-      api("/api/me/collections/" + c.id + "/items/reorder", { method: "POST", body: { order: ids, entry_ids: ids } })
-        .then(reload)
-        .catch(function () {
-          /* Fallback: upsert each item with its new position. */
-          Promise.all(ids.map(function (eid, pos) {
-            return api("/api/me/collections/" + c.id + "/items", { method: "POST", body: { entry_id: eid, position: pos } }).catch(function () {});
-          })).then(reload);
-        });
+
+function viewCollection(id) {
+  var root = el("div");
+  root.appendChild(el("p", "my-kicker", "My layer"));
+  var back = el("a", "btn btn-quiet", "All collections"); back.href = "#/collections";
+  root.appendChild(back);
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Loading this collection..."));
+  root.appendChild(wrap);
+  setView(root, "Collection");
+  function reload() { viewCollection(id); }
+  api("/api/me/collections/" + id).then(function (data) {
+    var c = data && data.collection ? data.collection : data;
+    if (!c) { wrap.innerHTML = ""; wrap.appendChild(errorBox("This collection could not be loaded", null, "#/collections")); return; }
+    wrap.innerHTML = "";
+    document.title = (c.name || "Collection") + " | The Ultimate Book of Shadows";
+    wrap.appendChild(el("h1", null, c.name || "Collection"));
+    if (c.description) wrap.appendChild(el("p", "measure", c.description));
+    var items = asArray(c.items, ["items", "entries"]).slice()
+      .sort(function (a, b) { return (a.position || 0) - (b.position || 0); });
+    var topActions = el("div", "my-actions");
+    if (items.length) {
+      var first = items[0].entry || items[0];
+      var readBtn = el("a", "btn btn-primary", "Read in order");
+      readBtn.href = "#/entry/" + escId(first.id) + "?via=collection:" + c.id;
+      topActions.appendChild(readBtn);
     }
-    up.addEventListener("click", function () { reorder(idx - 1); });
-    down.addEventListener("click", function () { reorder(idx + 1); });
-    rm.addEventListener("click", function () {
-      api("/api/me/collections/" + c.id + "/items/" + escId(e.id), { method: "DELETE" })
-        .then(function () { toast("Removed from the collection."); reload(); })
-        .catch(function () { toast("That item could not be removed."); });
+    var expBtn = el("a", "btn", "Export this collection");
+    expBtn.href = "#/collection/" + c.id + "/print";
+    topActions.appendChild(expBtn);
+    wrap.appendChild(topActions);
+    if (!items.length) {
+      wrap.appendChild(el("p", "empty-note", "This collection is empty. Open any entry and choose Add to a collection."));
+    } else {
+      var list = el("ul", "card-list");
+      items.forEach(function (item, idx) {
+        var e = normEntry(item.entry || item);
+        var controls = el("div", "my-actions");
+        controls.appendChild(el("span", "position-num", String(idx + 1)));
+        var up = el("button", "btn btn-small", "Move up"); up.type = "button"; up.disabled = idx === 0;
+        var down = el("button", "btn btn-small", "Move down"); down.type = "button"; down.disabled = idx === items.length - 1;
+        var rm = el("button", "btn btn-small btn-danger", "Remove"); rm.type = "button";
+        function reorder(newIdx) {
+          var ids = items.map(function (x) { return (x.entry || x).id; });
+          var moved = ids.splice(idx, 1)[0]; ids.splice(newIdx, 0, moved);
+          api("/api/me/collections/" + c.id + "/items/reorder", { method: "POST", body: { order: ids, entry_ids: ids } })
+            .then(reload)
+            .catch(function () {
+              /* Fallback: upsert each item with its new position. */
+              Promise.all(ids.map(function (eid, pos) {
+                return api("/api/me/collections/" + c.id + "/items", { method: "POST", body: { entry_id: eid, position: pos } }).catch(function () {});
+              })).then(reload);
+            });
+        }
+        up.addEventListener("click", function () { reorder(idx - 1); });
+        down.addEventListener("click", function () { reorder(idx + 1); });
+        rm.addEventListener("click", function () {
+          var li = rm.closest("li");
+          if (li) li.remove();
+          holdDelete("colitem:" + c.id + ":" + e.id, function () {
+            return api("/api/me/collections/" + c.id + "/items/" + escId(e.id), { method: "DELETE" });
+          }, {
+            toastText: "Item removed.",
+            onUndo: function () { if ((location.hash || "").indexOf("#/collection/") === 0) reload(); },
+            onFail: function (err) {
+              toast(serverReason(err, "That item could not be removed."));
+              if ((location.hash || "").indexOf("#/collection/") === 0) reload();
+            }
+          });
+        });
+        controls.appendChild(up); controls.appendChild(down); controls.appendChild(rm);
+        if (item.note) controls.appendChild(el("span", "claim-note", item.note));
+        var li = el("li"); li.appendChild(entryCard(e, { extra: controls })); list.appendChild(li);
+      });
+      wrap.appendChild(list);
+    }
+    var del = el("button", "btn btn-small btn-danger", "Delete this collection"); del.type = "button";
+    del.addEventListener("click", function () {
+      api("/api/me/collections/" + c.id, { method: "DELETE" }).then(function () { toast("Collection deleted."); location.hash = "#/collections"; })
+        .catch(function (err) { toast(serverReason(err, "That collection could not be deleted.")); });
     });
-    controls.appendChild(up); controls.appendChild(down); controls.appendChild(rm);
-    var li = el("li"); li.appendChild(entryCard(e, { extra: controls })); list.appendChild(li);
+    wrap.appendChild(del);
+  }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("This collection could not be loaded", err, "#/collections")); });
+}
+
+/* N3 print view: the collection as a clean list (title, item names,
+   one-line summaries). Personal notes join the list only when the
+   reader turns "Include my notes" on here; it rests off. The Print
+   button is the reader's own action; print CSS strips the app chrome. */
+function viewCollectionPrint(id, params) {
+  var root = el("div", "print-view");
+  var controls = el("div", "print-actions");
+  var back = el("a", "btn btn-quiet", "Back to the collection"); back.href = "#/collection/" + id;
+  controls.appendChild(back);
+  var includeNotes = params.get("notes") === "1";
+  var tog = el("label", "toggle-row");
+  var cb = el("input"); cb.type = "checkbox"; cb.checked = includeNotes;
+  cb.addEventListener("change", function () {
+    location.hash = "#/collection/" + id + "/print" + (cb.checked ? "?notes=1" : "");
   });
-  if (!items.length) list.appendChild(el("li", "empty-note", "This collection is empty. Open any entry and choose Add to a collection."));
-  sec.appendChild(list);
-  var exp = el("a", "btn btn-small", "Export this collection (JSON)");
-  exp.href = "/api/me/collections/" + c.id + "/export"; exp.setAttribute("download", "");
-  sec.appendChild(exp);
-  var del = el("button", "btn btn-small btn-danger", "Delete this collection"); del.type = "button";
-  del.addEventListener("click", function () {
-    api("/api/me/collections/" + c.id, { method: "DELETE" }).then(function () { toast("Collection deleted."); reload(); })
-      .catch(function () { toast("That collection could not be deleted."); });
-  });
-  sec.appendChild(document.createTextNode(" ")); sec.appendChild(del);
-  return sec;
+  tog.appendChild(cb);
+  tog.appendChild(el("span", null, "Include my notes"));
+  controls.appendChild(tog);
+  var printBtn = el("button", "btn btn-primary", "Print"); printBtn.type = "button";
+  printBtn.addEventListener("click", function () { window.print(); });
+  controls.appendChild(printBtn);
+  var dl = el("a", "btn", "Download JSON");
+  dl.href = "/api/me/collections/" + id + "/export"; dl.setAttribute("download", "");
+  controls.appendChild(dl);
+  root.appendChild(controls);
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Preparing the list..."));
+  root.appendChild(wrap);
+  setView(root, "Print collection");
+  api("/api/me/collections/" + id).then(function (data) {
+    var c = data && data.collection ? data.collection : data;
+    if (!c) { wrap.innerHTML = ""; wrap.appendChild(errorBox("This collection could not be loaded", null, "#/collections")); return; }
+    var items = asArray(c.items, ["items", "entries"]).slice()
+      .sort(function (a, b) { return (a.position || 0) - (b.position || 0); });
+    function paint(notesByEntry) {
+      wrap.innerHTML = "";
+      wrap.appendChild(el("h1", null, c.name || "Collection"));
+      if (c.description) wrap.appendChild(el("p", "measure", c.description));
+      var ol = el("ol", "print-list");
+      items.forEach(function (item) {
+        var e = normEntry(item.entry || item);
+        var li = el("li", "print-item");
+        var a = el("a", null, e.name); a.href = "#/entry/" + escId(e.id);
+        li.appendChild(a);
+        if (e.summary) li.appendChild(el("p", "summary", e.summary));
+        if (item.note) li.appendChild(el("p", "claim-note", item.note));
+        if (notesByEntry && notesByEntry[e.id]) {
+          notesByEntry[e.id].forEach(function (n) {
+            li.appendChild(el("p", "print-note", n.body || n.text || ""));
+          });
+        }
+        ol.appendChild(li);
+      });
+      wrap.appendChild(ol);
+      if (!items.length) wrap.appendChild(el("p", "empty-note", "This collection is empty."));
+    }
+    if (includeNotes) {
+      apiSoft("/api/me/notes?limit=200").then(function (nd) {
+        var byEntry = {};
+        asArray(nd, ["notes", "results"]).forEach(function (n) {
+          (byEntry[n.entry_id] = byEntry[n.entry_id] || []).push(n);
+        });
+        paint(byEntry);
+      });
+    } else {
+      paint(null);
+    }
+  }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("This collection could not be loaded", err, "#/collection/" + id)); });
 }
 
 /* ---------- views: journal ---------- */
+/* J2 + T-14: Results-due membership is a derived fact, recomputed at
+   every render from the entry's own fields: results empty AND the
+   check-back date (the payload's results_due field) is today or
+   past, by the reader's local date. Nothing is stored or flagged. */
+function journalIsDue(j, todayStr) {
+  var noResults = !(j.results && String(j.results).trim());
+  return noResults && !!j.results_due && j.results_due <= todayStr;
+}
+function addDaysStr(dateStr, n) {
+  var d = new Date(dateStr + "T12:00:00");
+  if (isNaN(d.getTime())) return dateStr;
+  d.setDate(d.getDate() + n);
+  return localDateStr(d);
+}
+function journalLinks(j) {
+  return asArray(j.entry_links || j.entries || j.links, []).map(function (l) { return l.entry || l; })
+    .filter(function (e) { return e && e.id; });
+}
+
 function viewJournal(params) {
   var root = el("div");
   root.appendChild(el("p", "my-kicker", "My layer"));
   root.appendChild(el("h1", null, "Practice journal"));
-  root.appendChild(el("p", "measure", "A spell describes what was meant to happen. The journal records what answered. Results are a separate field on purpose: fill them in later, when you know them."));
+  /* J1 section order: Results due (when non-empty), the New entry
+     button row, then the entries list. Nothing else. Results due is
+     the answer-owed surface, so it lands first (T-11). */
+  var dueWrap = el("div"); root.appendChild(dueWrap);
+  var newRow = el("div", "journal-new-row"); root.appendChild(newRow);
+  var chipRow = el("div", "kind-chips"); root.appendChild(chipRow);
   var listWrap = el("div"); listWrap.appendChild(el("p", "loading", "Loading your journal...")); root.appendChild(listWrap);
   var editorWrap = el("div"); root.appendChild(editorWrap);
   setView(root, "Journal");
-  api("/api/me/journal").then(function (data) {
-    var items = asArray(data, ["journal", "entries", "results"]);
-    items.sort(function (a, b) { return String(b.entry_date || "").localeCompare(String(a.entry_date || "")); });
+  var todayStr = localDateStr(new Date());
+  var kindFilter = "all";
+  function reload() { viewJournal(new URLSearchParams()); }
+  api("/api/me/journal?limit=200").then(function (data) {
+    var items = asArray(data, ["journal_entries", "journal", "entries", "results"]);
+    items.sort(function (a, b) {
+      var d = String(b.entry_date || "").localeCompare(String(a.entry_date || ""));
+      return d !== 0 ? d : (b.id || 0) - (a.id || 0);
+    });
     listWrap.innerHTML = "";
-    var newBtn = el("button", "btn btn-primary", "New journal entry"); newBtn.type = "button";
-    newBtn.addEventListener("click", function () { renderJournalEditor(editorWrap, null, reload); });
-    listWrap.appendChild(newBtn);
-    if (!items.length) listWrap.appendChild(el("p", "empty-note", "No journal entries yet. Start one above, or open an entry and choose I did this."));
-    items.forEach(function (j) { listWrap.appendChild(journalCard(j, editorWrap, reload)); });
+    if (!items.length) {
+      /* J6: the empty journal is one exact line and one action. */
+      newRow.innerHTML = "";
+      chipRow.innerHTML = "";
+      listWrap.appendChild(el("p", "empty-note", "No journal entries yet. A spell describes what was meant to happen. The journal records what answered."));
+      var start = el("button", "btn btn-primary", "Start your first entry"); start.type = "button";
+      start.addEventListener("click", function () { renderJournalEditor(editorWrap, null, reload); editorWrap.scrollIntoView(); });
+      listWrap.appendChild(start);
+      return;
+    }
+    var newBtn = el("button", "btn btn-primary", "New entry"); newBtn.type = "button";
+    newBtn.addEventListener("click", function () { renderJournalEditor(editorWrap, null, reload); editorWrap.scrollIntoView(); });
+    newRow.appendChild(newBtn);
+
+    function paintDue() {
+      dueWrap.innerHTML = "";
+      var due = items.filter(function (j) { return journalIsDue(j, todayStr); });
+      /* J2: most overdue first; ties go to the newest entry. */
+      due.sort(function (a, b) {
+        var d = String(a.results_due).localeCompare(String(b.results_due));
+        if (d !== 0) return d;
+        var e = String(b.entry_date || "").localeCompare(String(a.entry_date || ""));
+        return e !== 0 ? e : (b.id || 0) - (a.id || 0);
+      });
+      if (!due.length) return;
+      var sec = el("section", "results-due");
+      sec.appendChild(el("h2", null, "Results due"));
+      due.forEach(function (j) { sec.appendChild(journalCard(j, { due: true, editorWrap: editorWrap, reload: reload, onRemind: remind })); });
+      dueWrap.appendChild(sec);
+    }
+    function remind(j) {
+      var newDate = addDaysStr(j.results_due, 7);
+      api("/api/me/journal/" + j.id, { method: "PUT", body: { results_due: newDate } }).then(function () {
+        j.results_due = newDate;
+        toast("Check-back moved to " + newDate);
+        paintDue();
+      }).catch(function (err) {
+        toast(serverReason(err, "That change could not be saved."));
+      });
+    }
+    function paintChips() {
+      chipRow.innerHTML = "";
+      var kinds = [["all", "All"], ["practice", "Practice"], ["divination", "Divination"], ["dream", "Dream"]];
+      kinds.forEach(function (pair) {
+        var n = pair[0] === "all" ? items.length : items.filter(function (j) { return j.kind === pair[0]; }).length;
+        var b = el("button", "kind-chip" + (kindFilter === pair[0] ? " kind-chip-on" : ""), pair[1] + " (" + n + ")");
+        b.type = "button";
+        b.setAttribute("aria-pressed", String(kindFilter === pair[0]));
+        b.addEventListener("click", function () { kindFilter = pair[0]; paintChips(); paintList(); });
+        chipRow.appendChild(b);
+      });
+    }
+    function paintList() {
+      listWrap.innerHTML = "";
+      var ctx = { editorWrap: editorWrap, reload: reload };
+      if (kindFilter !== "all") {
+        /* J3: choosing a kind drops the month grouping for one flat
+           newest-first list, the same rule as Search S1. */
+        items.filter(function (j) { return j.kind === kindFilter; })
+          .forEach(function (j) { listWrap.appendChild(journalCard(j, ctx)); });
+        return;
+      }
+      var months = [], byMonth = {};
+      items.forEach(function (j) {
+        var key = j.entry_date ? j.entry_date.slice(0, 7) : "";
+        if (!byMonth[key]) { byMonth[key] = []; months.push(key); }
+        byMonth[key].push(j);
+      });
+      months.forEach(function (key) {
+        var group = byMonth[key];
+        var label = "No date", monthName = "";
+        if (key) {
+          var y = key.slice(0, 4), m = parseInt(key.slice(5, 7), 10);
+          monthName = MONTH_NAMES[m - 1] || "";
+          label = monthName + " " + y;
+        }
+        var sec = el("section", "journal-month");
+        sec.appendChild(el("h2", "month-head", label));
+        sec.appendChild(g1List(group, function (j) { return journalCard(j, ctx); },
+          "Show all " + group.length + " in " + (monthName || "this group")));
+        listWrap.appendChild(sec);
+      });
+    }
+    paintDue();
+    paintChips();
+    paintList();
     var editId = params.get("edit");
     if (editId) {
       var found = items.filter(function (j) { return String(j.id) === String(editId); })[0];
-      if (found) renderJournalEditor(editorWrap, found, reload);
+      if (found) { renderJournalEditor(editorWrap, found, reload); editorWrap.scrollIntoView(); }
     }
-    function reload() { viewJournal(new URLSearchParams()); }
   }).catch(function (err) { listWrap.innerHTML = ""; listWrap.appendChild(errorBox("Your journal could not be loaded", err, "#/journal")); });
 }
-function journalCard(j, editorWrap, reload) {
-  var card = el("article", "card");
+
+function journalCard(j, ctx) {
+  ctx = ctx || {};
+  var card = el("article", "card journal-card");
   card.appendChild(el("h3", null, j.title || titleCase(j.kind || "practice") + " entry"));
   var meta = el("div", "meta-row");
   if (j.entry_date) meta.appendChild(el("span", null, j.entry_date));
-  if (j.kind) meta.appendChild(el("span", null, titleCase(j.kind)));
-  if (j.moon_phase) meta.appendChild(el("span", null, "Moon: " + j.moon_phase + (j.moon_sign ? " in " + j.moon_sign : "")));
+  /* J4: the kind pill wording is exactly the kind's own name. */
+  if (j.kind) meta.appendChild(el("span", "pill kind-pill", titleCase(j.kind)));
+  if (ctx.due && j.results_due) meta.appendChild(el("span", "badge badge-due", "Due " + j.results_due));
   card.appendChild(meta);
+  /* J4: the moon line exists only when the entry recorded a phase;
+     it never renders an unknown placeholder. */
+  if (j.moon_phase) {
+    card.appendChild(el("p", "meta-row", "Moon: " + j.moon_phase + (j.moon_sign ? " in " + j.moon_sign : "")));
+  }
   if (j.materials) card.appendChild(el("p", null, "Materials: " + j.materials));
-  if (j.narrative) card.appendChild(el("p", "summary", j.narrative));
-  var links = asArray(j.entries || j.links || j.entry_links, []);
+  if (j.narrative) card.appendChild(el("p", "summary" + (ctx.due ? " clamp-2" : ""), j.narrative));
+  var links = journalLinks(j);
   if (links.length) {
-    var row = el("p");
-    links.forEach(function (l) { var e = l.entry || l; if (e.id) row.appendChild(entryLinkBtn({ id: e.id, name: e.name || e.id })); row.appendChild(document.createTextNode(" ")); });
+    var row = el("p", "chip-row");
+    links.forEach(function (e) { row.appendChild(entryLinkBtn({ id: e.id, name: e.name || e.id })); row.appendChild(document.createTextNode(" ")); });
     card.appendChild(row);
   }
   var res = el("div", "results-box");
-  if (j.results) { res.appendChild(el("p", null, "Results: " + j.results)); }
-  else {
-    res.appendChild(el("p", "results-pending", "Results still to come" + (j.results_due ? ". Worth checking back around " + j.results_due + "." : ". Add them later, when you know them.")));
+  if (j.results && String(j.results).trim()) {
+    res.classList.add("results-filled");
+    var rt = el("p", "results-text clamp-3", j.results);
+    res.appendChild(rt);
+    if (String(j.results).length > 160) {
+      var more = el("button", "btn btn-quiet btn-small", "Read more"); more.type = "button";
+      more.addEventListener("click", function () {
+        var open = rt.classList.toggle("clamp-3");
+        more.textContent = open ? "Read more" : "Read less";
+      });
+      res.appendChild(more);
+    }
+  } else {
+    res.appendChild(el("p", "results-tocome", "Results still to come."));
   }
   card.appendChild(res);
+  var actions = el("div", "my-actions");
+  if (ctx.due) {
+    var add = el("button", "btn btn-small btn-primary", "Add results"); add.type = "button";
+    add.addEventListener("click", function () {
+      renderJournalEditor(ctx.editorWrap, j, ctx.reload, { focusResults: true });
+      ctx.editorWrap.scrollIntoView();
+    });
+    actions.appendChild(add);
+    var rem = el("button", "btn btn-small", "Remind me in a week"); rem.type = "button";
+    rem.addEventListener("click", function () { if (ctx.onRemind) ctx.onRemind(j); });
+    actions.appendChild(rem);
+  }
   var edit = el("button", "btn btn-small", "Edit"); edit.type = "button";
-  edit.addEventListener("click", function () { renderJournalEditor(editorWrap, j, reload); editorWrap.scrollIntoView(); });
-  var actions = el("div", "my-actions"); actions.appendChild(edit); card.appendChild(actions);
+  edit.addEventListener("click", function () { renderJournalEditor(ctx.editorWrap, j, ctx.reload); ctx.editorWrap.scrollIntoView(); });
+  actions.appendChild(edit);
+  card.appendChild(actions);
   return card;
 }
-function renderJournalEditor(wrap, j, reload) {
+function renderJournalEditor(wrap, j, reload, opts) {
+  opts = opts || {};
   wrap.innerHTML = "";
   var form = el("form", "form-grid my-layer");
   form.appendChild(el("h2", null, j ? "Edit journal entry" : "New journal entry"));
+  /* T-13: save and delete failures surface the server's reason in
+     this inline error area. */
+  var errArea = el("p", "my-error");
+  errArea.setAttribute("role", "alert");
+  errArea.hidden = true;
+  form.appendChild(errArea);
+  function showError(err, fallback) {
+    errArea.textContent = serverReason(err, fallback);
+    errArea.hidden = false;
+  }
   function field(labelText, input, hint) {
     var lab = el("label", "field", labelText);
     if (hint) lab.appendChild(el("span", "hint", hint));
     lab.appendChild(input); form.appendChild(lab); return input;
   }
   function textInput(val) { var i = el("input"); i.type = "text"; i.value = val || ""; return i; }
+  var todayStr = localDateStr(new Date());
   var kind = el("select");
-  ["practice", "divination", "dream"].forEach(function (k) { var o = el("option", null, titleCase(k)); o.value = k; if (j && j.kind === k) o.selected = true; kind.appendChild(o); });
+  ["practice", "divination", "dream"].forEach(function (k) { var o = el("option", null, titleCase(k)); o.value = k; kind.appendChild(o); });
+  kind.value = j && j.kind ? j.kind : "practice";
   field("Kind", kind);
   var title = field("Title", textInput(j && j.title));
-  var date = el("input"); date.type = "date"; date.value = (j && j.entry_date) || new Date().toISOString().slice(0, 10);
+  var date = el("input"); date.type = "date"; date.value = (j && j.entry_date) || todayStr;
   field("Date", date);
-  var moon = field("Moon phase", textInput(j && j.moon_phase), "Filled in for you when you start from an entry. Change it if your sky said otherwise.");
+  var moon = textInput(j && j.moon_phase);
+  var moonLab = el("label", "field", "Moon phase");
+  var moonHint = el("span", "hint", "Moon fields fill automatically for today's entries.");
+  moonLab.appendChild(moonHint);
+  moonLab.appendChild(moon);
+  form.appendChild(moonLab);
   var sign = field("Moon sign", textInput(j && j.moon_sign));
-  var materials = field("Materials used", textInput(j && j.materials));
+  /* J5 materials: the free-text field stays, and when the entry is
+     linked to book entries, a chip picker above it offers the
+     materials those entries name (their own names and correspondence
+     values), linked entries first. Tapping a chip toggles the term
+     in the field. */
+  var materials = textInput(j && j.materials);
+  var links = j ? journalLinks(j) : [];
+  if (links.length) {
+    var chipBox = el("div", "mat-chips");
+    chipBox.appendChild(el("span", "hint", "From your linked entries:"));
+    var chipRow = el("p", "chip-row");
+    chipBox.appendChild(chipRow);
+    form.appendChild(chipBox);
+    links.forEach(function (le) {
+      apiSoft("/api/entries/" + escId(le.id)).then(function (raw) {
+        if (!raw) return;
+        var le2 = normEntry(raw);
+        var terms = [le2.name];
+        corrPairs(le2).forEach(function (p) { terms.push(splitQualifier(p.value).value); });
+        var seen = {};
+        terms.forEach(function (term) {
+          if (!term || seen[term]) return;
+          seen[term] = true;
+          var chip = el("button", "tag", term); chip.type = "button";
+          chip.addEventListener("click", function () {
+            var parts = materials.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+            var ix = parts.indexOf(term);
+            if (ix >= 0) parts.splice(ix, 1); else parts.push(term);
+            materials.value = parts.join(", ");
+          });
+          chipRow.appendChild(chip);
+          chipRow.appendChild(document.createTextNode(" "));
+        });
+      });
+    });
+  }
+  field("Materials used", materials);
   var narrative = el("textarea"); narrative.value = (j && j.narrative) || "";
   field("What I did, changed, and felt", narrative);
   var resultsBox = el("div", "results-box");
   resultsBox.appendChild(el("p", "results-pending", "Results come later. Leave this blank now and complete it when you know what happened."));
   var results = el("textarea"); results.value = (j && j.results) || ""; results.placeholder = "Complete later...";
   var rLab = el("label", "field", "Results"); rLab.appendChild(results); resultsBox.appendChild(rLab);
-  var due = el("input"); due.type = "date"; due.value = (j && j.results_due) || "";
+  var due = el("input"); due.type = "date";
+  /* J5: the check-back default is 7 days from the ENTRY date, not
+     from whenever the entry happens to be saved. */
+  due.value = j ? (j.results_due || "") : addDaysStr(date.value || todayStr, 7);
   var dLab = el("label", "field", "Check back on"); dLab.appendChild(due); resultsBox.appendChild(dLab);
   form.appendChild(resultsBox);
   var save = el("button", "btn btn-primary", j ? "Save changes" : "Save entry"); save.type = "submit"; form.appendChild(save);
   if (j) {
+    /* J5: delete sits at the editor foot, danger styled, with an
+       inline one-step confirm (no modal). Journal deletes keep this
+       confirm; the T-16a Undo treatment is for instant list actions. */
+    var delZone = el("div", "my-actions");
     var del = el("button", "btn btn-danger", "Delete entry"); del.type = "button";
     del.addEventListener("click", function () {
-      api("/api/me/journal/" + j.id, { method: "DELETE" }).then(function () { toast("Journal entry deleted."); reload(); })
-        .catch(function () { toast("That entry could not be deleted."); });
+      delZone.innerHTML = "";
+      delZone.appendChild(el("span", "lens-confirm-label", "Delete?"));
+      var yes = el("button", "btn btn-small btn-danger", "Yes"); yes.type = "button";
+      yes.addEventListener("click", function () {
+        api("/api/me/journal/" + j.id, { method: "DELETE" }).then(function () { toast("Journal entry deleted."); reload(); })
+          .catch(function (err) { showError(err, "That entry could not be deleted."); });
+      });
+      var keep = el("button", "btn btn-small", "Keep"); keep.type = "button";
+      keep.addEventListener("click", function () { renderJournalEditor(wrap, j, reload, opts); });
+      delZone.appendChild(yes); delZone.appendChild(keep);
     });
-    form.appendChild(del);
+    delZone.appendChild(del);
+    form.appendChild(delZone);
   }
+  /* J5 moon rule: auto-fill only when the entry date is today. A
+     backdated entry keeps blank moon fields (the sky differed) and
+     shows the hint instead. Values this session auto-filled are
+     withdrawn if the date moves off today; anything the reader
+     typed is left alone. */
+  var moonAuto = { phase: "", sign: "" };
+  function syncMoon() {
+    var isToday = date.value === todayStr;
+    moonHint.hidden = isToday;
+    if (!isToday) {
+      if (moon.value && moon.value === moonAuto.phase) moon.value = "";
+      if (sign.value && sign.value === moonAuto.sign) sign.value = "";
+      moonAuto = { phase: "", sign: "" };
+      return;
+    }
+    apiSoft("/api/today").then(function (t) {
+      if (!t || date.value !== todayStr) return;
+      if (!moon.value || moon.value === moonAuto.phase) { moon.value = t.moon_phase || ""; moonAuto.phase = moon.value; }
+      if (!sign.value || sign.value === moonAuto.sign) { sign.value = t.moon_sign || ""; moonAuto.sign = sign.value; }
+    });
+  }
+  var dueDirty = false;
+  due.addEventListener("input", function () { dueDirty = true; });
+  date.addEventListener("change", function () {
+    if (!j && !dueDirty && date.value) due.value = addDaysStr(date.value, 7);
+    syncMoon();
+  });
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
+    errArea.hidden = true;
     var body = { kind: kind.value, title: title.value, entry_date: date.value, moon_phase: moon.value, moon_sign: sign.value, materials: materials.value, narrative: narrative.value, results: results.value, results_due: due.value || null };
-    if (j && j.entry_ids) body.entry_ids = j.entry_ids;
-    if (j && j.links) body.entry_ids = asArray(j.links).map(function (l) { return (l.entry || l).id; }).filter(Boolean);
+    if (j) {
+      var ids = journalLinks(j).map(function (e) { return e.id; });
+      if (j.entry_ids) ids = j.entry_ids;
+      if (ids.length) body.entry_ids = ids;
+    }
     var call = j ? api("/api/me/journal/" + j.id, { method: "PUT", body: body }) : api("/api/me/journal", { method: "POST", body: body });
-    call.then(function () { toast("Journal saved."); reload(); }).catch(function () {
-      if (j) api("/api/me/journal/" + j.id, { method: "POST", body: body }).then(function () { toast("Journal saved."); reload(); }).catch(function () { toast("That entry could not be saved."); });
-      else toast("That entry could not be saved.");
-    });
+    call.then(function () { toast("Journal saved."); reload(); })
+      .catch(function (err) { showError(err, "That entry could not be saved."); });
   });
   wrap.appendChild(form);
-  if (!j) {
-    apiSoft("/api/today").then(function (t) {
-      if (t && t.moon_phase && !moon.value) moon.value = t.moon_phase;
-      if (t && t.moon_sign && !sign.value) sign.value = t.moon_sign;
-      if (!due.value) due.value = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-    });
+  syncMoon();
+  if (opts.focusResults) {
+    /* J2: Add results lands the reader in the Results field itself:
+       scrolled to it and focused, not at the top of the form. */
+    results.scrollIntoView({ block: "center" });
+    results.focus();
+  } else {
+    var first = form.querySelector("input, select, textarea"); if (first) first.focus();
   }
-  var first = form.querySelector("input, select, textarea"); if (first) first.focus();
 }
 
 /* ---------- views: mine (personal hub) and my notes ---------- */
@@ -4104,46 +5298,116 @@ function startLensDelete(lens, row) {
   });
 }
 
+/* N1: Mine is a dashboard, not a menu of links. Sections in order:
+   Favorites preview, Collections preview, Notes preview, Reading,
+   Lenses, Export. Every preview shows real content from the reader's
+   own layer, and every preview header carries its total count. */
+function mineSection(title, seeAllHref) {
+  var sec = el("section", "mine-section");
+  var head = el("div", "mine-section-head");
+  head.appendChild(el("h2", null, title));
+  var badge = el("span", "count-badge", "");
+  badge.hidden = true;
+  head.appendChild(badge);
+  if (seeAllHref) {
+    var all = el("a", "see-all", "See all");
+    all.href = seeAllHref;
+    head.appendChild(all);
+  }
+  sec.appendChild(head);
+  var body = el("div", "mine-section-body");
+  body.appendChild(el("p", "loading", "Loading..."));
+  sec.appendChild(body);
+  sec._badge = badge;
+  sec._body = body;
+  return sec;
+}
+function minePreviewRow(href, titleText, descText) {
+  var a = el("a", "mine-preview-row");
+  a.href = href;
+  a.setAttribute("data-nav-row", "");
+  var main = el("span", "mine-row-main");
+  main.appendChild(el("span", "mine-row-title", titleText));
+  if (descText) main.appendChild(el("span", "mine-row-desc", descText));
+  a.appendChild(main);
+  return a;
+}
+
 function viewMine() {
   var root = el("div", "mine-hub");
   root.appendChild(el("p", "my-kicker", "My layer"));
   root.appendChild(el("h1", null, "Mine"));
   root.appendChild(el("p", "measure", "Everything in your layer: the entries you saved, the collections you built, your journal, and your notes. Only you see any of this. It is kept apart from the sourced entries."));
-  var list = el("div", "mine-list");
-  root.appendChild(list);
-  var rows = [
-    { href: "#/favorites", title: "Favorites", desc: "Entries you saved for quick return.", path: "/api/me/favorites", keys: ["favorites", "entries", "results"], noun: "saved" },
-    { href: "#/collections", title: "Collections", desc: "Groups you build yourself: a working, a season, a study list.", path: "/api/me/collections", keys: ["collections", "results"], noun: "collections" },
-    { href: "#/journal", title: "Journal", desc: "What you did, and what answered. Results are filled in later.", path: "/api/me/journal", keys: ["journal", "entries", "results"], noun: "entries" },
-    { href: "#/notes", title: "My notes", desc: "Every note you have written, across all entries.", path: "/api/me/notes", keys: ["notes", "results"], noun: "notes" }
-  ];
-  rows.forEach(function (r) {
-    var a = el("a", "mine-row"); a.href = r.href;
-    var main = el("span", "mine-row-main");
-    main.appendChild(el("span", "mine-row-title", r.title));
-    main.appendChild(el("span", "mine-row-desc", r.desc));
-    a.appendChild(main);
-    var count = el("span", "mine-row-count", "");
-    a.appendChild(count);
-    list.appendChild(a);
-    apiSoft(r.path).then(function (data) {
-      if (!data) return;
-      var n = asArray(data, r.keys).length;
-      count.textContent = n + " " + r.noun;
+  root.addEventListener("pointerdown", function (ev) {
+    var t = ev.target.closest ? ev.target.closest("[data-nav-row]") : null;
+    if (t) ev.preventDefault();
+  });
+
+  var favSec = mineSection("Favorites", "#/favorites");
+  root.appendChild(favSec);
+  apiSoft("/api/me/favorites").then(function (data) {
+    var body = favSec._body;
+    body.innerHTML = "";
+    if (!data) { body.appendChild(el("p", "empty-note", "Your favorites could not be loaded.")); return; }
+    var items = asArray(data, ["favorites", "entries", "results"])
+      .map(function (raw) { return normEntry(raw.entry || raw); }).filter(function (e) { return e && e.id; });
+    favSec._badge.hidden = false;
+    favSec._badge.textContent = String(items.length);
+    if (!items.length) { body.appendChild(el("p", "empty-note", "No favorites yet. Open any entry and choose Save as favorite.")); return; }
+    items.slice(0, 5).forEach(function (e) {
+      body.appendChild(minePreviewRow("#/entry/" + escId(e.id), e.name,
+        (e.volume_number != null ? "Volume " + e.volume_number : "") + (e.status === "built" ? " \u00B7 Full entry" : e.status === "catalog" ? " \u00B7 Catalog entry" : "")));
     });
   });
-  /* Reading row: its count comes from the progress endpoint's global
-     block, not the list-length pattern the other rows use. */
-  var readRow = el("a", "mine-row"); readRow.href = "#/reading";
-  var readMain = el("span", "mine-row-main");
-  readMain.appendChild(el("span", "mine-row-title", "Reading"));
-  readMain.appendChild(el("span", "mine-row-desc", "Where you left off, and how much of each volume you have read."));
-  readRow.appendChild(readMain);
-  var readCount = el("span", "mine-row-count", "");
-  readRow.appendChild(readCount);
-  list.appendChild(readRow);
+
+  var colSec = mineSection("Collections", "#/collections");
+  root.appendChild(colSec);
+  apiSoft("/api/me/collections").then(function (data) {
+    var body = colSec._body;
+    body.innerHTML = "";
+    if (!data) { body.appendChild(el("p", "empty-note", "Your collections could not be loaded.")); return; }
+    var cols = asArray(data, ["collections", "results"]).slice()
+      .sort(function (a, b) { return String(b.created_at || "").localeCompare(String(a.created_at || "")); });
+    colSec._badge.hidden = false;
+    colSec._badge.textContent = String(cols.length);
+    if (!cols.length) { body.appendChild(el("p", "empty-note", "No collections yet. Create one from the Collections page.")); return; }
+    cols.slice(0, 3).forEach(function (c) {
+      body.appendChild(minePreviewRow("#/collection/" + c.id, c.name || "Collection",
+        c.item_count != null ? c.item_count + (c.item_count === 1 ? " entry" : " entries") : (c.description || "")));
+    });
+  });
+
+  var noteSec = mineSection("My notes", "#/notes");
+  root.appendChild(noteSec);
+  apiSoft("/api/me/notes?limit=200").then(function (data) {
+    var body = noteSec._body;
+    body.innerHTML = "";
+    if (!data) { body.appendChild(el("p", "empty-note", "Your notes could not be loaded.")); return; }
+    var notes = asArray(data, ["notes", "results"]);
+    noteSec._badge.hidden = false;
+    noteSec._badge.textContent = String(notes.length);
+    if (!notes.length) { body.appendChild(el("p", "empty-note", "No notes yet. Open any entry and write one in its My layer section.")); return; }
+    notes.slice(0, 3).forEach(function (n) {
+      var when = n.updated_at || n.created_at;
+      body.appendChild(minePreviewRow("#/entry/" + escId(n.entry_id),
+        (n.body || n.text || "").split("\n")[0].slice(0, 80),
+        when ? String(when).slice(0, 10) : ""));
+    });
+  });
+
+  /* Reading: the progress summary itself is the preview content, and
+     the section leads to the full Reading page (N5). */
+  var readSec = mineSection("Reading", "#/reading");
+  root.appendChild(readSec);
   apiSoft("/api/me/progress").then(function (data) {
-    if (data && data.global) readCount.textContent = data.global.total_read + " of " + data.global.total_built + " read";
+    var body = readSec._body;
+    body.innerHTML = "";
+    if (!data || !data.global) { body.appendChild(el("p", "empty-note", "Your reading progress could not be loaded.")); return; }
+    readSec._badge.hidden = false;
+    readSec._badge.textContent = String(data.global.total_read);
+    body.appendChild(minePreviewRow("#/reading",
+      data.global.total_read + " of " + data.global.total_built + " full entries read (" + data.global.percent_read + "%)",
+      "Where you left off, and how much of each volume you have read."));
   });
 
   /* Lenses in Mine (L4): the management home. Rows apply WITHOUT the
@@ -4273,51 +5537,158 @@ function viewReading() {
   loadProgress();
 }
 
+/* N4: the notes aggregate is grouped by entry. The API returns
+   notes newest first (updated_at desc), so grouping by first
+   appearance orders the entry groups by their most recent note and
+   keeps each group's notes newest first, with no extra sorting. */
 function viewNotes() {
   var root = el("div");
   root.appendChild(el("p", "my-kicker", "My layer"));
   root.appendChild(el("h1", null, "My notes"));
-  root.appendChild(el("p", "measure", "Every note in your layer, newest first. Each note belongs to one entry; open the entry to add or change notes in context."));
+  root.appendChild(el("p", "measure", "Every note in your layer, gathered under the entry it belongs to. Tap a note to read it in full, change it, or remove it."));
+  var errArea = el("p", "my-error");
+  errArea.setAttribute("role", "alert");
+  errArea.hidden = true;
+  root.appendChild(errArea);
+  function showError(err, fallback) {
+    errArea.textContent = serverReason(err, fallback);
+    errArea.hidden = false;
+  }
   var wrap = el("div");
   wrap.appendChild(el("p", "loading", "Loading your notes..."));
   root.appendChild(wrap);
   setView(root, "My notes");
-  api("/api/me/notes").then(function (data) {
+  api("/api/me/notes?limit=200").then(function (data) {
     var notes = asArray(data, ["notes", "results"]);
     wrap.innerHTML = "";
     if (!notes.length) {
       wrap.appendChild(el("p", "empty-note", "No notes yet. Open any entry and write your first note in its My layer section."));
+      var browse = el("a", "btn", "Browse by volume"); browse.href = "#/browse";
+      wrap.appendChild(browse);
       return;
     }
-    var nameLinks = {};
+    var groups = [], byEntry = {};
     notes.forEach(function (n) {
+      if (!byEntry[n.entry_id]) { byEntry[n.entry_id] = []; groups.push(n.entry_id); }
+      byEntry[n.entry_id].push(n);
+    });
+    /* Entry names for the group headers, capped so a long history
+       does not fan out into hundreds of requests. */
+    var names = {};
+    var nameJobs = groups.slice(0, 24).map(function (eid) {
+      return apiSoft("/api/entries/" + escId(eid)).then(function (raw) {
+        var e = raw ? normEntry(raw) : null;
+        if (e && e.name) names[eid] = e.name;
+      });
+    });
+    var listBox = el("div");
+    if (notes.length >= 10) {
+      var filterWrap = el("div", "filter-wrap");
+      var filter = el("input", "filter-input");
+      filter.type = "search";
+      filter.placeholder = "Search within notes";
+      filter.setAttribute("aria-label", "Search within notes");
+      filter.addEventListener("input", function () { paint(filter.value.trim().toLowerCase()); });
+      filterWrap.appendChild(filter);
+      wrap.appendChild(filterWrap);
+    }
+    wrap.appendChild(listBox);
+    function noteRow(n) {
       var item = el("div", "note-item mine-note");
-      item.appendChild(el("p", null, n.body || n.text || ""));
+      var bodyText = n.body || n.text || "";
       var when = n.updated_at || n.created_at;
-      if (when) item.appendChild(el("time", null, String(when).slice(0, 10)));
-      var open = el("a", "entry-link", "Open the entry");
-      open.href = "#/entry/" + escId(n.entry_id);
-      item.appendChild(open);
-      if (n.entry_id) (nameLinks[n.entry_id] = nameLinks[n.entry_id] || []).push(open);
-      var del = el("button", "btn btn-small btn-danger", "Delete note"); del.type = "button";
-      del.addEventListener("click", function () {
-        api("/api/me/notes/" + n.id, { method: "DELETE" }).then(function () {
-          toast("Note deleted.");
-          viewNotes();
-        }).catch(function () { toast("That note could not be deleted."); });
+      var head = el("button", "note-toggle"); head.type = "button";
+      head.setAttribute("aria-expanded", "false");
+      if (when) head.appendChild(el("time", null, String(when).slice(0, 10)));
+      var preview = el("span", "note-preview clamp-2", bodyText);
+      head.appendChild(preview);
+      item.appendChild(head);
+      var full = el("div", "note-full");
+      full.hidden = true;
+      full.appendChild(el("p", null, bodyText));
+      var acts = el("div", "my-actions");
+      var editBtn = el("button", "btn btn-small", "Edit"); editBtn.type = "button";
+      editBtn.addEventListener("click", function () {
+        full.innerHTML = "";
+        var ta = el("textarea");
+        ta.value = bodyText;
+        ta.setAttribute("aria-label", "Edit note");
+        full.appendChild(ta);
+        var editRow = el("div", "my-actions");
+        var saveBtn = el("button", "btn btn-small btn-primary", "Save"); saveBtn.type = "button";
+        var cancelBtn = el("button", "btn btn-small btn-quiet", "Cancel"); cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", function () { viewNotes(); });
+        saveBtn.addEventListener("click", function () {
+          api("/api/me/notes/" + n.id, { method: "PUT", body: { body: ta.value } }).then(function () {
+            toast("Note updated.");
+            viewNotes();
+          }).catch(function (err) { showError(err, "That note could not be saved."); });
+        });
+        editRow.appendChild(saveBtn); editRow.appendChild(cancelBtn);
+        full.appendChild(editRow);
+        ta.focus();
       });
-      var acts = el("div", "my-actions"); acts.appendChild(del); item.appendChild(acts);
-      wrap.appendChild(item);
-    });
-    /* Fill in entry names where the API gives them, capped so a long
-       history does not fan out into hundreds of requests. */
-    Object.keys(nameLinks).slice(0, 24).forEach(function (eid) {
-      apiSoft("/api/entries/" + escId(eid)).then(function (raw) {
-        if (!raw) return;
-        var e = normEntry(raw);
-        if (e && e.name) nameLinks[eid].forEach(function (a) { a.textContent = "Open " + e.name; });
+      var delBtn = el("button", "btn btn-small btn-danger", "Delete"); delBtn.type = "button";
+      delBtn.addEventListener("click", function () {
+        /* T-16a, on the shared note-delete machinery: instant in the
+           UI, the DELETE held for the Undo window. */
+        item.remove();
+        var pending = { timer: null };
+        pendingNoteDeletes[n.id] = pending;
+        pending.timer = window.setTimeout(function () {
+          delete pendingNoteDeletes[n.id];
+          performNoteDelete(n.id).catch(function (err) {
+            showError(err, "That note could not be deleted.");
+            if ((location.hash || "").indexOf("#/notes") === 0) viewNotes();
+          });
+        }, 5000);
+        toast("Note removed.", {
+          actionLabel: "Undo",
+          duration: 5000,
+          onAction: function () {
+            window.clearTimeout(pending.timer);
+            delete pendingNoteDeletes[n.id];
+            if ((location.hash || "").indexOf("#/notes") === 0) viewNotes();
+          }
+        });
       });
-    });
+      acts.appendChild(editBtn); acts.appendChild(delBtn);
+      full.appendChild(acts);
+      item.appendChild(full);
+      head.addEventListener("click", function () {
+        var open = full.hidden;
+        full.hidden = !open;
+        preview.classList.toggle("clamp-2", !open);
+        head.setAttribute("aria-expanded", String(open));
+      });
+      return item;
+    }
+    function paint(q) {
+      listBox.innerHTML = "";
+      var anyShown = false;
+      groups.forEach(function (eid) {
+        var groupNotes = byEntry[eid].filter(function (n) {
+          if (!q) return true;
+          var inBody = (n.body || n.text || "").toLowerCase().indexOf(q) >= 0;
+          var inName = (names[eid] || "").toLowerCase().indexOf(q) >= 0;
+          return inBody || inName;
+        });
+        if (!groupNotes.length) return;
+        anyShown = true;
+        var sec = el("section", "notes-group");
+        var head = el("h2", "section-head");
+        var link = el("a", null, names[eid] || "Open the entry");
+        link.href = "#/entry/" + escId(eid);
+        head.appendChild(link);
+        head.appendChild(el("span", "count-badge", String(groupNotes.length)));
+        sec.appendChild(head);
+        groupNotes.forEach(function (n) { sec.appendChild(noteRow(n)); });
+        listBox.appendChild(sec);
+      });
+      if (!anyShown) listBox.appendChild(el("p", "empty-note", "No notes match that search."));
+    }
+    Promise.all(nameJobs).then(function () { paint(""); });
+    paint("");
   }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("Your notes could not be loaded", err, "#/notes")); });
 }
 
@@ -4406,7 +5777,7 @@ function tabForRoute(p) {
     case "browse": case "volume": case "entry": case "atlas": return "browse";
     case "search": return "search";
     case "journal": return "journal";
-    case "mine": case "favorites": case "collections": case "notes": case "reading": return "mine";
+    case "mine": case "favorites": case "collections": case "collection": case "notes": case "reading": return "mine";
     default: return "home";
   }
 }
@@ -4455,6 +5826,8 @@ function parseHash() {
 function route() {
   flushPendingNoteDeletes();
   flushPendingLensDeletes();
+  flushPendingFavoriteDeletes();
+  flushHeldDeletes();
   /* The Today sheet and the Lens name sheet live on document.body;
      a navigation ends them. */
   document.querySelectorAll(".today-sheet, .today-backdrop, .lens-sheet, .sheet-top-backdrop").forEach(function (n) { n.remove(); });
@@ -4481,13 +5854,15 @@ function route() {
   if (p[0] === "search") return viewSearch(r.params, { restoreY: wasPop ? savedScrollFor("#/search") : null });
   if (p[0] === "intentions") return viewIntentions();
   if (p[0] === "intention" && p[1]) return viewIntention(p[1]);
-  if (p[0] === "materials") return viewMaterials();
+  if (p[0] === "materials") return viewMaterials(p[1]);
   if (p[0] === "atlas" && p[1]) return viewAtlas(p.slice(1).join("/"), r.params);
   if (p[0] === "mine") return viewMine();
   if (p[0] === "reading") return viewReading();
   if (p[0] === "notes") return viewNotes();
   if (p[0] === "favorites") return viewFavorites();
   if (p[0] === "collections") return viewCollections(r.params);
+  if (p[0] === "collection" && p[1] && p[2] === "print") return viewCollectionPrint(p[1], r.params);
+  if (p[0] === "collection" && p[1]) return viewCollection(p[1]);
   if (p[0] === "journal") return viewJournal(r.params);
   var root = el("div");
   root.appendChild(el("h1", null, "That page is not in this book"));

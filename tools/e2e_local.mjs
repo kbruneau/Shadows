@@ -53,7 +53,8 @@ const ASSETS = {
   },
 };
 
-const worker = (await import(path.join(root, 'src/worker.js'))).default;
+const workerModule = await import(path.join(root, 'src/worker.js'));
+const worker = workerModule.default;
 const env = { DB, ASSETS, IMAGES: { async get() { return null; } }, ALLOW_LOCAL_USER: 'true' };
 const envLocked = { ...env, ALLOW_LOCAL_USER: 'false' };
 
@@ -152,6 +153,41 @@ check(
 check('planetary hours: sunrise/sunset match series ends', ph.day?.[0]?.start === r.body.sunrise && ph.day?.[11]?.end === r.body.sunset);
 check('June at 41N: day hours longer than night hours', hourLen(ph.day?.[0] || {}) > hourLen(ph.night?.[0] || {}), `${hourLen(ph.day?.[0] || {})} vs ${hourLen(ph.night?.[0] || {})}`);
 check('planetary hours current is null for a date that is not today', ph.current === null, JSON.stringify(ph.current));
+// Pre-sunrise current hour (Phase 6b): the endpoint reads the real
+// clock, so there is no HTTP seam for a fixed pre-sunrise instant and
+// no public `now` param was added. The exported helper is exercised
+// directly with fixed instants against the same sun math the
+// endpoint uses; the HTTP checks above pin the response shape.
+{
+  const I = workerModule.__internals;
+  check('worker exposes the planetary-current test seam', !!I && typeof I.planetaryCurrent === 'function' && typeof I.sunForLocalDate === 'function');
+  if (I && typeof I.planetaryCurrent === 'function') {
+    const tz = -300, lat = 41.3, lon = -72.7;
+    const day = I.sunForLocalDate(2026, 12, 11, tz, lat, lon);
+    const next = I.sunForLocalDate(2026, 12, 12, tz, lat, lon);
+    const wd = new Date(Date.UTC(2026, 11, 11)).getUTCDay();
+    check('sun events exist for the pre-sunrise fixture date', !!day && !!next && day.sunrise < day.sunset);
+    const lastStretch = I.planetaryCurrent(day.sunrise - 30 * 60000, 2026, 12, 11, tz, lat, lon, wd, day, next);
+    check('pre-sunrise, final stretch: current is night hour 12 of the previous night', !!lastStretch && lastStretch.period === 'night' && lastStretch.n === 12, JSON.stringify(lastStretch));
+    const deepNight = I.planetaryCurrent(day.sunrise - 4 * 3600000, 2026, 12, 11, tz, lat, lon, wd, day, next);
+    check('pre-sunrise, hours earlier: current is an earlier hour of the previous night', !!deepNight && deepNight.period === 'night' && deepNight.n >= 1 && deepNight.n < 12, JSON.stringify(deepNight));
+    const midday = I.planetaryCurrent(day.sunrise + (day.sunset - day.sunrise) / 2, 2026, 12, 11, tz, lat, lon, wd, day, next);
+    check('midday instant still resolves to a day hour', !!midday && midday.period === 'day' && midday.n >= 1 && midday.n <= 12, JSON.stringify(midday));
+    const justDark = I.planetaryCurrent(day.sunset + 30 * 60000, 2026, 12, 11, tz, lat, lon, wd, day, next);
+    check('just after sunset still resolves to night hour 1 of the same date', !!justDark && justDark.period === 'night' && justDark.n === 1, JSON.stringify(justDark));
+    const notToday = I.planetaryCurrent(null, 2026, 12, 11, tz, lat, lon, wd, day, next);
+    check('no instant (requested date) still resolves to null current', notToday === null, JSON.stringify(notToday));
+    // Ruler continuity across the seam: the hour in force just before
+    // sunrise is the last hour of yesterday's night table, whose ruler
+    // continues the Chaldean sequence from yesterday's day ruler.
+    const prevDate = new Date(Date.UTC(2026, 11, 11) - 86400000);
+    const prevDay = I.sunForLocalDate(prevDate.getUTCFullYear(), prevDate.getUTCMonth() + 1, prevDate.getUTCDate(), tz, lat, lon);
+    const prevWd = (wd + 6) % 7;
+    const prevFirst = CHALDEAN.indexOf(['Sun', 'Moon', 'Mars', 'Mercury', 'Jupiter', 'Venus', 'Saturn'][prevWd]);
+    const prevNight = I.hourSeries(prevDay.sunset, day.sunrise, prevFirst + 12, tz, day.sunrise - 30 * 60000);
+    check('previous night table ends exactly at today sunrise and its hour 12 contains the pre-sunrise instant', prevNight.hours[11].end === I.hourSeries(day.sunrise, day.sunset, 0, tz, null).hours[0].start && prevNight.current === 12, JSON.stringify(prevNight.hours[11]));
+  }
+}
 
 // --- personal layer + multi-user partitioning ---
 const A = 'kyle@example.com', B = 'other@example.com';

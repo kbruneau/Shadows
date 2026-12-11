@@ -52,6 +52,27 @@ function toast(msg, opts) {
    show the server's reason instead of a generic line (T-13). */
 function api(path, opts) {
   opts = opts || {};
+  var method = (opts.method || "GET").toUpperCase();
+  /* Offline write-queue: a personal-layer write that cannot reach
+     the server is not lost. It is queued on this device and replayed
+     when the connection returns, and the call resolves with a
+     { __queued: true } receipt so surfaces can show their local
+     state (see the queue module below). A server rejection is an
+     answer, not an outage: it is never queued and surfaces verbatim
+     (T-13). The lens /use touch only maintains list order, so it is
+     excluded: queueing it would report a save nobody made. */
+  if (method !== "GET" && typeof path === "string" && path.indexOf("/api/me/") === 0
+      && opts.queue !== false && !/\/use$/.test(path)) {
+    if (!navigator.onLine) return Promise.resolve(wqEnqueue(path, method, opts));
+    return apiRequest(path, opts).catch(function (err) {
+      if (err && err.networkError) return wqEnqueue(path, method, opts);
+      throw err;
+    });
+  }
+  return apiRequest(path, opts);
+}
+function apiRequest(path, opts) {
+  opts = opts || {};
   var init = { method: opts.method || "GET", headers: { "Accept": "application/json" } };
   if (opts.body != null) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
   return fetch(path, init).then(function (res) {
@@ -72,6 +93,12 @@ function api(path, opts) {
       if (!opts.method || opts.method === "GET") snapStore(path, data);
       return data;
     });
+  }, function () {
+    /* The fetch itself rejected: no answer came back at all. The
+       marker lets api() tell an outage from a server rejection. */
+    var err = new Error("The request could not reach the server.");
+    err.networkError = true;
+    throw err;
   });
 }
 function toRoman(n) {
@@ -201,6 +228,218 @@ function snapFirst(path, onData) {
     onData(fresh, false);
   });
   return snap;
+}
+
+/* ---------- offline write-queue ----------
+   Personal-layer writes that cannot reach the server are kept on
+   THIS device, in order, and replayed when the connection returns:
+   on the online event, on app load, and when the reader taps the
+   sync strip. Only /api/me/* writes issued through api() queue;
+   catalog and read traffic never do. The queue is per-device by
+   design (it holds this device's unsent writes) and is NOT part of
+   the personal export.
+   Per-surface behavior:
+   - Notes: a queued new note shows at once, marked waiting, on the
+     entry's My Layer and in My notes; a queued edit or delete marks
+     the listed note with the waiting dot.
+   - Journal: a queued new entry shows as a waiting card on the
+     journal home once the list next loads; queued edits and
+     check-back moves dot the entry's card.
+   - Favorites: queued changes dot the entry in Favorites and in
+     the Mine preview. A queued add for an entry not yet listed has
+     nothing to dot; it appears when the flush lands it.
+   - Read marks: queued silently (they are automatic, not saves the
+     reader made) and deduped per entry, latest wins.
+   - Lenses: the save sheet closes on the queued receipt; a queued
+     change to an existing lens dots its Mine row.
+   - Collections and everything else: queue + toast; the dot shows
+     in the Mine collections preview.
+   Held deletes (T-16a) stay their own mechanism: they fire through
+   api(), so a held delete that fires while offline lands here
+   exactly once as a queued DELETE instead of being lost, and the
+   Undo window has already closed by then, so nothing double-sends.
+   Waiting dots transport, never transact (T-12): a dot only says a
+   change is waiting; tapping the sync strip is the sync attempt. */
+var WQ_KEY = "bos-write-queue";
+var WQ_VERSION = 1;
+var wqFlushing = false;
+function wqRead() {
+  try {
+    var raw = JSON.parse(localStorage.getItem(WQ_KEY) || "null");
+    if (!raw || raw.v !== WQ_VERSION || !Array.isArray(raw.items)) return [];
+    return raw.items.filter(function (it) { return it && it.path && it.method; });
+  } catch (e) { return []; }
+}
+function wqStore(items) {
+  try { localStorage.setItem(WQ_KEY, JSON.stringify({ v: WQ_VERSION, items: items })); } catch (e) { /* storage unavailable: the write stays in the toast's promise only */ }
+  paintSyncStrip();
+}
+function wqCount() { return wqRead().length; }
+function wqLabelFor(path, method, opts) {
+  if (opts.label) return opts.label;
+  if (path.indexOf("/api/me/notes") === 0) return "Note";
+  if (path.indexOf("/api/me/journal") === 0) return "Journal entry";
+  if (path.indexOf("/api/me/favorites") === 0) return "Favorite";
+  if (path.indexOf("/api/me/lenses") === 0) return "Lens";
+  if (path.indexOf("/api/me/collections") === 0) return "Collection";
+  if (path.indexOf("/api/me/read") === 0) return "Reading mark";
+  return "Change";
+}
+/* Dot targets name the listed thing a queued change belongs to:
+   note:<id>, journal:<id>|new, fav:<entry id>, lens:<id>|new,
+   read:<entry id>, collection:<id>, entry:<id> (a new note whose
+   home entry should show it waiting). */
+function wqTargetsFor(path, method, body) {
+  var seg = path.split("/").filter(function (s) { return s.length; });
+  var res = seg[2], id = seg[3] ? decodeURIComponent(seg[3]) : null;
+  var out = [];
+  if (res === "notes") {
+    if (id) out.push("note:" + id);
+    else if (body && body.entry_id) out.push("entry:" + body.entry_id);
+  } else if (res === "journal") {
+    out.push(id ? "journal:" + id : "journal:new");
+  } else if (res === "favorites") {
+    var fid = id || (body && body.entry_id);
+    if (fid) out.push("fav:" + fid);
+  } else if (res === "lenses") {
+    out.push(id ? "lens:" + id : "lens:new");
+  } else if (res === "read") {
+    var rid = id || (body && body.entry_id);
+    if (rid) out.push("read:" + rid);
+  } else if (res === "collections") {
+    if (id) out.push("collection:" + id);
+  }
+  return out;
+}
+function wqEnqueue(path, method, opts) {
+  var items = wqRead();
+  var body = opts.body != null ? opts.body : null;
+  if (path === "/api/me/read" && body && body.entry_id) {
+    items = items.filter(function (it) {
+      return !(it.path === "/api/me/read" && it.body && it.body.entry_id === body.entry_id);
+    });
+  }
+  var item = {
+    id: "wq" + Date.now().toString(36) + Math.floor(Math.random() * 1679616).toString(36),
+    ts: Date.now(),
+    method: method,
+    path: path,
+    body: body,
+    label: wqLabelFor(path, method, opts),
+    targets: wqTargetsFor(path, method, body)
+  };
+  items.push(item);
+  wqStore(items);
+  if (!opts.silentQueue) {
+    toast(item.label + (method === "DELETE" ? " removal" : "") + " saved on this device. It will sync when you are back online.", { duration: 4600 });
+  }
+  return { __queued: true, queue_id: item.id };
+}
+function wqHasTarget(target) {
+  return wqRead().some(function (it) { return (it.targets || []).indexOf(target) >= 0; });
+}
+function syncDotEl() {
+  var d = el("span", "sync-dot");
+  d.setAttribute("role", "img");
+  d.setAttribute("aria-label", "Waiting to sync");
+  d.title = "Waiting to sync";
+  return d;
+}
+function wqDot(target) { return wqHasTarget(target) ? syncDotEl() : null; }
+/* Queued new notes for one entry, as note-shaped objects the My
+   Layer and My notes renders can show before the server has them. */
+function wqPendingNotes(entryId) {
+  return wqRead().filter(function (it) {
+    return it.method === "POST" && it.path === "/api/me/notes" && it.body && it.body.entry_id === entryId;
+  }).map(function (it) {
+    return { id: it.id, entry_id: entryId, body: it.body.body || "", created_at: new Date(it.ts).toISOString(), __pending: true };
+  });
+}
+function wqPendingJournals() {
+  return wqRead().filter(function (it) {
+    return it.method === "POST" && it.path === "/api/me/journal";
+  }).map(function (it) {
+    var b = it.body || {};
+    return { id: null, __pending: true, kind: b.kind || "practice", title: b.title || "", entry_date: b.entry_date || "", moon_phase: b.moon_phase || "", moon_sign: b.moon_sign || "", materials: b.materials || "", narrative: b.narrative || "", results: b.results || "", results_due: b.results_due || null, entry_links: [] };
+  });
+}
+/* FIFO replay. A 4xx is an answer: the item is dropped and the
+   server's reason is reported once for the whole batch (T-13).
+   A network failure or a 5xx stops the flush where it stands and
+   keeps the rest queued. */
+function wqFlush() {
+  if (wqFlushing) return;
+  if (!wqRead().length || !navigator.onLine) { paintSyncStrip(); return; }
+  wqFlushing = true;
+  var dropped = [];
+  var flushed = 0;
+  function step() {
+    var items = wqRead();
+    if (!items.length) return finish();
+    var item = items[0];
+    var init = { method: item.method, headers: { "Accept": "application/json" } };
+    if (item.body != null) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(item.body); }
+    fetch(item.path, init).then(function (res) {
+      if (res.ok || res.status === 204) {
+        flushed++;
+        wqStore(wqRead().filter(function (x) { return x.id !== item.id; }));
+        step();
+        return;
+      }
+      return res.text().then(function (txt) {
+        var msg = null;
+        try { var p = JSON.parse(txt); msg = p && (p.error || p.message) || null; } catch (e) { /* not JSON */ }
+        if (res.status >= 400 && res.status < 500) {
+          dropped.push(msg || ("Request failed (" + res.status + ")"));
+          wqStore(wqRead().filter(function (x) { return x.id !== item.id; }));
+          step();
+        } else {
+          finish();
+        }
+      });
+    }).catch(function () { finish(); });
+  }
+  function finish() {
+    wqFlushing = false;
+    paintSyncStrip();
+    if (dropped.length === 1) toast(dropped[0]);
+    else if (dropped.length > 1) toast("One change could not be saved: " + dropped[0]);
+    if (flushed > 0) repaintPersonalView();
+  }
+  step();
+}
+/* After a flush lands changes, the personal list on screen repaints
+   so its waiting dots clear. Never under the reader's fingers: a
+   focused field means they are mid-edit, and the dots will clear on
+   the next navigation instead. */
+function repaintPersonalView() {
+  var a = document.activeElement;
+  if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable)) return;
+  if (/\#\/(mine|notes|journal|favorites|collections|collection|reading)/.test(location.hash || "")) route();
+}
+/* The strip is the queue's public face: hidden at rest, the plain
+   offline line when offline with nothing waiting, and a count when
+   changes are waiting, offline or on. Tapping it attempts a flush. */
+function paintSyncStrip() {
+  var strip = document.getElementById("offlineStrip");
+  if (!strip) return;
+  var inner = strip.querySelector(".offline-strip-inner");
+  var n = wqCount();
+  if (n > 0) {
+    strip.hidden = false;
+    strip.classList.add("sync-strip-action");
+    strip.title = "Tap to sync now";
+    if (inner) {
+      inner.textContent = navigator.onLine
+        ? n + (n === 1 ? " change" : " changes") + " waiting to sync."
+        : "Offline. " + n + (n === 1 ? " change" : " changes") + " waiting to sync.";
+    }
+  } else {
+    strip.classList.remove("sync-strip-action");
+    strip.removeAttribute("title");
+    if (inner) inner.textContent = "Offline. Showing saved pages. Journal saves on this device and syncs later.";
+    strip.hidden = navigator.onLine;
+  }
 }
 
 /* ---------- skeleton loading states (exact layout, from first paint) ---------- */
@@ -831,6 +1070,184 @@ function openImageViewer(list, startIndex, opener) {
   closeBtn.focus();
 }
 
+/* ---------- curated trails (P6-1) ----------
+   Trails are editorial data, authored here in the client because the
+   Worker is frozen: each trail is a short, deliberate path through
+   real catalog entries, and every step carries a one-line "why this
+   step" written for the trail, in the book's voice. The why-lines
+   are data, never generated at runtime. Step names were checked
+   against the catalog when the trails were authored. Steps prefer
+   entries whose catalog rows carry a summary lead; the herb trail
+   walks built Volume III entries whose rows do not carry summaries
+   yet, so those step cards show the name and the why-line until the
+   full text lands. Progress is remembered per trail in localStorage
+   (bos-trail-progress): leaving and returning resumes the step, and
+   nothing ever advances on its own. */
+var TRAILS = [
+  {
+    slug: "first-steps-in-protection",
+    title: "First Steps in Protection",
+    intro: "A first path through the book's protective workings, from the threshold in.",
+    closing: "The house is lined, washed, walled, charmed, and spoken for. Walk it again whenever the threshold feels thin.",
+    steps: [
+      { id: "V16-WRK-003", name: "Black Salt Threshold Line", why: "Begin at the boundary. A line at the door is the oldest protection there is, and the easiest to lay." },
+      { id: "V16-WRK-020", name: "Salt Scrub & Floor Wash Cleansing", why: "Before anything is kept out, what is already inside gets cleared, from the back of the house to the front door." },
+      { id: "V16-WRK-001", name: "Fiery Wall of Protection", why: "The classic candle working of the book: a wall of fire raised around a person or a home." },
+      { id: "V16-WRK-007", name: "Salt & Iron Horseshoe Door Charm", why: "Salt for purity and iron for strength, fixed over the door so the protection stays when the candles are out." },
+      { id: "V16-WRK-006", name: "Psalm 91 House Protection", why: "Words kept in the house. The psalm tradition closes the path by giving the home a text to stand behind." }
+    ]
+  },
+  {
+    slug: "meet-the-moon",
+    title: "Meet the Moon",
+    intro: "The moon is the book's first clock. Walk one whole cycle, phase by phase.",
+    closing: "One full cycle, walked. The next new moon starts the path again.",
+    steps: [
+      { id: "V7-ADD-001", name: "The lunar cycle as a working calendar", why: "Start with the whole shape of the month, so each phase that follows has a place to sit." },
+      { id: "V7-ADD-002", name: "New Moon (phase)", why: "The cycle opens in darkness: the hour for beginnings, seeds, and intentions set quietly." },
+      { id: "V7-ADD-004", name: "First Quarter", why: "The light is half grown and pushing. Work here asks for momentum, and for decisions that hold." },
+      { id: "V7-ADD-006", name: "Full Moon (phase)", why: "The height of the cycle: culmination, charging, and gratitude for what the month has carried." },
+      { id: "V7-ADD-008", name: "Last Quarter", why: "The light turns down. What the full moon showed you, the last quarter asks you to release." },
+      { id: "V7-ADD-010", name: "Dark Moon", why: "The cycle closes in rest, in the quiet the next new moon grows out of." }
+    ]
+  },
+  {
+    slug: "herbs-of-the-craft",
+    title: "Herbs of the Craft",
+    intro: "Six plants that carry half the book between them. Meet them one at a time.",
+    closing: "Six herbs met. The rest of the garden waits in Volume III, in the book's own order.",
+    steps: [
+      { id: "V3-BOT-001", name: "Lavender", why: "Begin with the gentlest herb in the book: calm, cleanliness, and a quiet house." },
+      { id: "V3-BOT-004", name: "Rosemary", why: "The herb of remembrance, carried for memory, protection, and clear thinking." },
+      { id: "V3-BOT-006", name: "Chamomile", why: "A small sun in a cup: the soft end of the craft, in soothing, settling, and sleep." },
+      { id: "V3-BOT-013", name: "Thyme", why: "The old strewing herb of courage, burned and scattered long before it was ever cooked with." },
+      { id: "V3-BOT-016", name: "Bay Laurel", why: "Leaves for wishes and victory, written on and burned, and kept over doors since the ancient world." },
+      { id: "V3-BOT-002", name: "Mugwort", why: "End with the dream herb, and read its safety notes twice. Mugwort opens doors that need care." }
+    ]
+  }
+];
+var TRAIL_PROGRESS_KEY = "bos-trail-progress";
+function trailBySlug(slug) {
+  for (var i = 0; i < TRAILS.length; i++) if (TRAILS[i].slug === slug) return TRAILS[i];
+  return null;
+}
+function trailProgressAll() {
+  try {
+    var p = JSON.parse(localStorage.getItem(TRAIL_PROGRESS_KEY) || "{}");
+    return p && typeof p === "object" ? p : {};
+  } catch (e) { return {}; }
+}
+function trailState(slug) {
+  var trail = trailBySlug(slug);
+  var raw = trailProgressAll()[slug] || {};
+  var step = parseInt(raw.step, 10);
+  if (isNaN(step) || step < 0) step = 0;
+  if (trail && step > trail.steps.length - 1) step = trail.steps.length - 1;
+  return { step: step, done: !!raw.done };
+}
+function saveTrailState(slug, st) {
+  var all = trailProgressAll();
+  all[slug] = { step: st.step, done: !!st.done };
+  try { localStorage.setItem(TRAIL_PROGRESS_KEY, JSON.stringify(all)); } catch (e) {}
+}
+function viewTrail(slug) {
+  var trail = trailBySlug(slug);
+  var root = el("div");
+  if (!trail) {
+    root.appendChild(el("h1", null, "That trail is not in this book"));
+    root.appendChild(el("p", null, "The link may be old, or the trail may not be written yet."));
+    var homeA = el("a", "btn btn-primary", "Back to the home doors"); homeA.href = "#/"; root.appendChild(homeA);
+    setView(root, "Trail not found");
+    return;
+  }
+  var back = el("a", "btn btn-quiet", "Back to the home doors"); back.href = "#/"; root.appendChild(back);
+  root.appendChild(el("h1", null, trail.title));
+  root.appendChild(el("p", "measure", trail.intro));
+  var stage = el("div"); root.appendChild(stage);
+  setView(root, trail.title);
+  var entryCache = {};
+  function entryFor(id) {
+    if (entryCache[id]) return Promise.resolve(entryCache[id]);
+    return apiSoft("/api/entries/" + escId(id)).then(function (raw) {
+      var e = raw ? normEntry(raw) : null;
+      if (e) entryCache[id] = e;
+      return e;
+    });
+  }
+  function renderDone() {
+    stage.appendChild(el("h2", null, "Path complete"));
+    stage.appendChild(el("p", "measure", trail.closing));
+    var chips = el("div", "trail-chips");
+    chips.setAttribute("aria-label", "Every step of this trail");
+    trail.steps.forEach(function (s, si) {
+      var a = el("a", "trail-chip", (si + 1) + ". " + s.name);
+      a.href = "#/entry/" + escId(s.id);
+      chips.appendChild(a);
+    });
+    stage.appendChild(chips);
+    var row = el("div", "my-actions");
+    var again = el("button", "btn btn-primary", "Walk it again"); again.type = "button";
+    again.addEventListener("click", function () {
+      saveTrailState(trail.slug, { step: 0, done: false });
+      render();
+      stage.scrollIntoView();
+    });
+    row.appendChild(again);
+    stage.appendChild(row);
+  }
+  function render() {
+    var st = trailState(trail.slug);
+    stage.innerHTML = "";
+    if (st.done) { renderDone(); return; }
+    var i = st.step, step = trail.steps[i], total = trail.steps.length;
+    stage.appendChild(el("p", "trail-progress", "Step " + (i + 1) + " of " + total));
+    if (i > 0) {
+      var chips = el("div", "trail-chips");
+      chips.setAttribute("aria-label", "Steps walked so far");
+      trail.steps.slice(0, i).forEach(function (s, si) {
+        var b = el("button", "trail-chip", (si + 1) + ". " + s.name);
+        b.type = "button";
+        b.addEventListener("click", function () {
+          saveTrailState(trail.slug, { step: si, done: false });
+          render();
+          stage.scrollIntoView();
+        });
+        chips.appendChild(b);
+      });
+      stage.appendChild(chips);
+    }
+    var card = el("article", "card trail-step");
+    card.appendChild(el("h2", null, step.name));
+    var sumBox = el("div");
+    sumBox.appendChild(el("p", "loading", "Opening the entry..."));
+    card.appendChild(sumBox);
+    entryFor(step.id).then(function (e) {
+      sumBox.innerHTML = "";
+      if (e && e.summary) sumBox.appendChild(el("p", "summary", e.summary));
+      else if (!e) sumBox.appendChild(el("p", "empty-note", "This entry could not be loaded just now. You can still open it below."));
+    });
+    var why = el("div", "trail-why");
+    why.appendChild(el("p", "trail-why-label", "Why this step"));
+    why.appendChild(el("p", null, step.why));
+    card.appendChild(why);
+    var actions = el("div", "my-actions");
+    var open = el("a", "btn", "Open the entry"); open.href = "#/entry/" + escId(step.id);
+    actions.appendChild(open);
+    var next = el("button", "btn btn-primary", i === total - 1 ? "Finish" : "Next step");
+    next.type = "button";
+    next.addEventListener("click", function () {
+      if (i === total - 1) saveTrailState(trail.slug, { step: i, done: true });
+      else saveTrailState(trail.slug, { step: i + 1, done: false });
+      render();
+      stage.scrollIntoView();
+    });
+    actions.appendChild(next);
+    card.appendChild(actions);
+    stage.appendChild(card);
+  }
+  render();
+}
+
 /* ---------- views: home ---------- */
 /* ---------- today: almanac fetch, location, detail sheet ---------- */
 var WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -987,7 +1404,12 @@ function openTodaySheet(opener) {
         var table = el("div", "hour-table");
         (ph[pair[0]] || []).forEach(function (h) {
           var row = el("div", "hour-row");
-          var isNow = isTodayView() && ph.current && ph.current.period === pair[0] && ph.current.n === h.n;
+          /* The badge lights only when this row's own span holds
+             the current moment. Before sunrise the API's current
+             hour belongs to last night's table, which this sheet
+             does not show, so no row here may wear the badge. */
+          var isNow = isTodayView() && ph.current && ph.current.period === pair[0] && ph.current.n === h.n
+            && Date.parse(h.start) <= Date.now() && Date.now() < Date.parse(h.end);
           if (isNow) row.classList.add("hour-now");
           row.appendChild(el("span", "hour-n", String(h.n)));
           row.appendChild(el("span", "hour-ruler", h.ruler));
@@ -1196,6 +1618,31 @@ function viewHome() {
     items.slice(0, 8).forEach(function (e) { rail.appendChild(entryCard(e)); });
     contWrap.hidden = false;
   });
+
+  /* P6-1: curated trails sit under the Map lenses and the Continue
+     rail, as their own Home section. At most three, each card showing
+     where the reader left it. */
+  var trailsSec = el("section", "trails-home");
+  trailsSec.setAttribute("aria-label", "Trails");
+  trailsSec.appendChild(el("h2", null, "Trails"));
+  trailsSec.appendChild(el("p", "measure", "Short paths through the book, walked one entry at a time. Each step says why it is there."));
+  TRAILS.slice(0, 3).forEach(function (t) {
+    var st = trailState(t.slug);
+    var card = el("article", "card trail-card");
+    var h = el("h3");
+    var a = el("a", null, t.title); a.href = "#/trail/" + t.slug;
+    h.appendChild(a); card.appendChild(h);
+    card.appendChild(el("p", null, t.intro));
+    var meta = t.steps.length + " steps";
+    if (st.done) meta += " \u00B7 Completed";
+    else if (st.step > 0) meta += " \u00B7 Step " + (st.step + 1) + " of " + t.steps.length;
+    card.appendChild(el("p", "meta-row", meta));
+    var open = el("a", "btn btn-small", st.done ? "Walk it again" : (st.step > 0 ? "Continue the trail" : "Start the trail"));
+    open.href = "#/trail/" + t.slug;
+    card.appendChild(el("p")).appendChild(open);
+    trailsSec.appendChild(card);
+  });
+  root.appendChild(trailsSec);
 
   var volSection = el("section"); volSection.id = "volumes";
   volSection.appendChild(el("h2", null, "Browse by Volume"));
@@ -1626,7 +2073,9 @@ function viewEntry(id, params, opts) {
      E10: the read-state POST fires once per fresh entry open, never
      on a scroll restore. */
   if (opts.restoreY == null) {
-    fetch("/api/me/read", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ entry_id: id }) }).catch(function () {});
+    /* Through api() so an offline open queues the mark silently
+       instead of losing it; the queue dedupes per entry. */
+    api("/api/me/read", { method: "POST", body: { entry_id: id }, silentQueue: true }).catch(function () {});
   }
 }
 
@@ -2333,11 +2782,13 @@ function buildMyLayer(e) {
       : api("/api/me/favorites/" + escId(e.id), { method: "DELETE" }).catch(function () {
           return api("/api/me/favorites", { method: "DELETE", body: { entry_id: e.id } });
         });
-    call.then(function () {
+    call.then(function (res) {
       clearError();
       favBtn.setAttribute("aria-pressed", String(now));
       favBtn.textContent = now ? "Saved" : "Save as favorite";
-      toast(now ? "Saved to your favorites." : "Removed from your favorites.");
+      /* A queued change already raised the sync toast; the button
+         state above is the local truth until the flush lands. */
+      if (!(res && res.__queued)) toast(now ? "Saved to your favorites." : "Removed from your favorites.");
     }).catch(function (err) { showError(err, "That change could not be saved. Check your connection and try again."); });
   });
   actions.appendChild(favBtn);
@@ -2362,8 +2813,10 @@ function buildMyLayer(e) {
       }}).then(function (created) {
         clearError();
         var jid = created && (created.id || (created.entry && created.entry.id) || (created.journal_entry && created.journal_entry.id));
-        /* E8: one tap lands IN the new journal entry's editor. */
-        toast("Journal entry started");
+        /* E8: one tap lands IN the new journal entry's editor. A
+           queued creation has no id to land in yet, so it lands on
+           the journal home and the sync toast stands. */
+        if (!(created && created.__queued)) toast("Journal entry started");
         location.hash = jid ? "#/journal?edit=" + jid : "#/journal";
       }).catch(function (err) { showError(err, "The journal entry could not be created just now."); });
     });
@@ -2376,7 +2829,9 @@ function buildMyLayer(e) {
      undos render without a refetch. */
   var notesZone = el("div");
   var notesWrap = el("div");
-  var notes = asArray(my.notes, ["notes"]).slice().sort(function (a, b) {
+  /* Queued new notes for this entry ride at the head of the list:
+     they are the reader's newest words, still waiting to sync. */
+  var notes = wqPendingNotes(e.id).concat(asArray(my.notes, ["notes"]).slice()).sort(function (a, b) {
     return String(b.created_at || b.updated_at || "") < String(a.created_at || a.updated_at || "") ? -1 : 1;
   });
   function renderNotes() {
@@ -2388,6 +2843,16 @@ function buildMyLayer(e) {
       item.appendChild(bodyP);
       var when = n.updated_at || n.created_at;
       if (when) item.appendChild(el("time", null, String(when).slice(0, 10)));
+      if (n.__pending) {
+        /* A queued note has no server id yet: it shows its words
+           and its waiting dot, and offers no edit or delete until
+           it has synced and come back as a real note. */
+        item.appendChild(syncDotEl());
+        notesWrap.appendChild(item);
+        return;
+      }
+      var ndot = wqDot("note:" + n.id);
+      if (ndot) item.appendChild(ndot);
       var row = el("div", "my-actions");
       var editBtn = el("button", "btn btn-small", "Edit note"); editBtn.type = "button";
       editBtn.addEventListener("click", function () {
@@ -2405,10 +2870,10 @@ function buildMyLayer(e) {
         ta.focus();
         cancelBtn.addEventListener("click", renderNotes);
         saveBtn.addEventListener("click", function () {
-          api("/api/me/notes/" + n.id, { method: "PUT", body: { body: ta.value } }).then(function () {
+          api("/api/me/notes/" + n.id, { method: "PUT", body: { body: ta.value } }).then(function (res) {
             clearError();
             n.body = ta.value;
-            toast("Note updated.");
+            if (!(res && res.__queued)) toast("Note updated.");
             renderNotes();
           }).catch(function (err) { showError(err, "That note could not be saved."); });
         });
@@ -2458,8 +2923,19 @@ function buildMyLayer(e) {
   var save = el("button", "btn btn-primary", "Save note"); save.type = "submit"; form.appendChild(save);
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
-    api("/api/me/notes", { method: "POST", body: { entry_id: e.id, body: ta.value } }).then(function () {
+    api("/api/me/notes", { method: "POST", body: { entry_id: e.id, body: ta.value } }).then(function (res) {
       clearError();
+      if (res && res.__queued) {
+        /* Queued on this device: show the note here at once as a
+           waiting note instead of refetching a layer the server
+           has not seen yet. */
+        notes.unshift({ id: res.queue_id, entry_id: e.id, body: ta.value, created_at: new Date().toISOString(), __pending: true });
+        ta.value = "";
+        notesZone.hidden = false;
+        if (typeof writeBtn !== "undefined" && writeBtn) writeBtn.remove();
+        renderNotes();
+        return;
+      }
       toast("Note saved to your layer.");
       viewEntry(e.id);
     }).catch(function (err) { showError(err, "That note could not be saved."); });
@@ -3114,8 +3590,8 @@ function viewSearch(params, opts) {
         var call = m
           ? api("/api/me/lenses/" + m.id, { method: "PUT", body: payload })
           : api("/api/me/lenses", { method: "POST", body: payload });
-        call.then(function () {
-          toast("Lens saved.");
+        call.then(function (res) {
+          if (!(res && res.__queued)) toast("Lens saved.");
           closeName();
           closeSheet();
           /* Land on the view that was just saved, and repaint the
@@ -4659,7 +5135,10 @@ function viewFavorites() {
               }
             });
           });
-          return entryCard(e, { extra: remove });
+          var card = entryCard(e, { extra: remove });
+          var fdot = wqDot("fav:" + e.id);
+          if (fdot) { var fh = card.querySelector("h2, h3"); (fh || card).appendChild(fdot); }
+          return card;
         }, "Show all " + group.length));
         listBox.appendChild(sec);
       });
@@ -4904,6 +5383,7 @@ function viewJournal(params) {
   var newRow = el("div", "journal-new-row"); root.appendChild(newRow);
   var chipRow = el("div", "kind-chips"); root.appendChild(chipRow);
   var listWrap = el("div"); listWrap.appendChild(el("p", "loading", "Loading your journal...")); root.appendChild(listWrap);
+  var patternsWrap = el("div"); root.appendChild(patternsWrap);
   var editorWrap = el("div"); root.appendChild(editorWrap);
   setView(root, "Journal");
   var todayStr = localDateStr(new Date());
@@ -4916,7 +5396,7 @@ function viewJournal(params) {
       return d !== 0 ? d : (b.id || 0) - (a.id || 0);
     });
     listWrap.innerHTML = "";
-    if (!items.length) {
+    if (!items.length && !wqPendingJournals().length) {
       /* J6: the empty journal is one exact line and one action. */
       newRow.innerHTML = "";
       chipRow.innerHTML = "";
@@ -4948,9 +5428,9 @@ function viewJournal(params) {
     }
     function remind(j) {
       var newDate = addDaysStr(j.results_due, 7);
-      api("/api/me/journal/" + j.id, { method: "PUT", body: { results_due: newDate } }).then(function () {
+      api("/api/me/journal/" + j.id, { method: "PUT", body: { results_due: newDate } }).then(function (res) {
         j.results_due = newDate;
-        toast("Check-back moved to " + newDate);
+        if (!(res && res.__queued)) toast("Check-back moved to " + newDate);
         paintDue();
       }).catch(function (err) {
         toast(serverReason(err, "That change could not be saved."));
@@ -4971,6 +5451,11 @@ function viewJournal(params) {
     function paintList() {
       listWrap.innerHTML = "";
       var ctx = { editorWrap: editorWrap, reload: reload };
+      /* Queued new entries wait at the top of the list: they are
+         not in the server's list yet, and this card is the only
+         place they exist until the flush lands them. */
+      wqPendingJournals().filter(function (j) { return kindFilter === "all" || j.kind === kindFilter; })
+        .forEach(function (j) { listWrap.appendChild(journalCard(j, ctx)); });
       if (kindFilter !== "all") {
         /* J3: choosing a kind drops the month grouping for one flat
            newest-first list, the same rule as Search S1. */
@@ -5002,6 +5487,16 @@ function viewJournal(params) {
     paintDue();
     paintChips();
     paintList();
+    /* P6-2: the Patterns room exists only once the journal holds 3
+       or more entries. Below that there is no link, not even a
+       greyed one. The link itself is quiet and sits under the list. */
+    if (items.length >= 3) {
+      var prow = el("p", "patterns-link-row");
+      var pl = el("a", "btn btn-quiet", "Patterns in your journal");
+      pl.href = "#/journal/patterns";
+      prow.appendChild(pl);
+      patternsWrap.appendChild(prow);
+    }
     var editId = params.get("edit");
     if (editId) {
       var found = items.filter(function (j) { return String(j.id) === String(editId); })[0];
@@ -5019,6 +5514,8 @@ function journalCard(j, ctx) {
   /* J4: the kind pill wording is exactly the kind's own name. */
   if (j.kind) meta.appendChild(el("span", "pill kind-pill", titleCase(j.kind)));
   if (ctx.due && j.results_due) meta.appendChild(el("span", "badge badge-due", "Due " + j.results_due));
+  if (j.__pending) meta.appendChild(syncDotEl());
+  else if (j.id != null) { var jdot = wqDot("journal:" + j.id); if (jdot) meta.appendChild(jdot); }
   card.appendChild(meta);
   /* J4: the moon line exists only when the entry recorded a phase;
      it never renders an unknown placeholder. */
@@ -5050,6 +5547,9 @@ function journalCard(j, ctx) {
     res.appendChild(el("p", "results-tocome", "Results still to come."));
   }
   card.appendChild(res);
+  /* A waiting entry offers no actions: it has no server id to edit
+     or remind against until it has synced. */
+  if (j.__pending) return card;
   var actions = el("div", "my-actions");
   if (ctx.due) {
     var add = el("button", "btn btn-small btn-primary", "Add results"); add.type = "button";
@@ -5068,6 +5568,108 @@ function journalCard(j, ctx) {
   card.appendChild(actions);
   return card;
 }
+/* ---------- journal patterns (P6-2) ----------
+   Patterns is a quiet room off the Journal home, present only once
+   the journal holds 3 or more entries. Everything on it is counted
+   from the reader's own entries at render time (T-14): nothing is
+   stored, and nothing on the page claims a cause or a forecast.
+   Headers are plain descriptions of what was counted.
+   Intentions are not a section: the journal payload's linked entries
+   carry id, name, and volume only, so their intentions cannot be
+   counted from what the payload holds. Materials are counted from
+   the entry's materials text, split on commas, the shape the editor
+   writes. */
+var MOON_PHASE_ORDER = ["New Moon", "Waxing Crescent", "First Quarter", "Waxing Gibbous", "Full Moon", "Waning Gibbous", "Last Quarter", "Waning Crescent"];
+function journalPatternsData(items) {
+  var materials = {}, matKeys = [];
+  var phases = {}, extraPhases = [];
+  MOON_PHASE_ORDER.forEach(function (p) { phases[p] = 0; });
+  var withResults = 0;
+  items.forEach(function (j) {
+    if (j.results && String(j.results).trim()) withResults++;
+    if (j.moon_phase) {
+      if (!(j.moon_phase in phases)) { phases[j.moon_phase] = 0; extraPhases.push(j.moon_phase); }
+      phases[j.moon_phase]++;
+    }
+    if (j.materials) {
+      String(j.materials).split(",").forEach(function (piece) {
+        var name = piece.trim();
+        if (!name) return;
+        var key = name.toLowerCase();
+        if (!materials[key]) { materials[key] = { name: name, count: 0 }; matKeys.push(key); }
+        materials[key].count++;
+      });
+    }
+  });
+  var recurring = matKeys.map(function (k) { return materials[k]; })
+    .filter(function (m) { return m.count >= 2; })
+    .sort(function (a, b) { return (b.count - a.count) || a.name.localeCompare(b.name); });
+  return {
+    recurring: recurring,
+    phases: phases,
+    phaseNames: MOON_PHASE_ORDER.concat(extraPhases),
+    withResults: withResults,
+    total: items.length
+  };
+}
+function viewJournalPatterns() {
+  var root = el("div");
+  root.appendChild(el("p", "my-kicker", "My layer"));
+  root.appendChild(el("h1", null, "Patterns"));
+  root.appendChild(el("p", "measure", "Counts from your journal, as recorded. Nothing here claims a cause or a forecast; it is a record of what you have done, gathered in one place."));
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Counting your journal..."));
+  root.appendChild(wrap);
+  var back = el("a", "btn btn-quiet", "Back to the journal"); back.href = "#/journal"; root.appendChild(back);
+  setView(root, "Patterns");
+  api("/api/me/journal?limit=200").then(function (data) {
+    var items = asArray(data, ["journal_entries", "journal", "entries", "results"]);
+    wrap.innerHTML = "";
+    if (items.length < 3) {
+      /* The room only exists at 3 or more entries; a direct visit
+         below that says so plainly and points back. */
+      wrap.appendChild(el("p", "empty-note", "Patterns appear once your journal holds three or more entries."));
+      return;
+    }
+    var d = journalPatternsData(items);
+    var secM = el("section", "card my-layer patterns-sec");
+    secM.appendChild(el("h2", null, "Recurring materials"));
+    if (d.recurring.length) {
+      var ul = el("ul", "patterns-list");
+      d.recurring.forEach(function (m) {
+        var li = el("li", "patterns-row");
+        li.appendChild(el("span", null, m.name));
+        li.appendChild(el("span", "count-badge", "x" + m.count));
+        ul.appendChild(li);
+      });
+      secM.appendChild(ul);
+    } else {
+      secM.appendChild(el("p", "empty-note", "No material appears twice yet."));
+    }
+    wrap.appendChild(secM);
+    var secP = el("section", "card my-layer patterns-sec");
+    secP.appendChild(el("h2", null, "Workings by moon phase"));
+    var ul2 = el("ul", "patterns-list");
+    d.phaseNames.forEach(function (p) {
+      /* Zero-count phases stay listed, muted: the gap is part of the
+         record. This is the spec's deliberate exception. */
+      var li = el("li", "patterns-row" + (d.phases[p] ? "" : " patterns-zero"));
+      li.appendChild(el("span", null, p));
+      li.appendChild(el("span", "count-badge", String(d.phases[p])));
+      ul2.appendChild(li);
+    });
+    secP.appendChild(ul2);
+    wrap.appendChild(secP);
+    var secR = el("section", "card my-layer patterns-sec");
+    secR.appendChild(el("h2", null, "Results recorded"));
+    secR.appendChild(el("p", null, d.withResults + " of " + d.total + " entries have results"));
+    wrap.appendChild(secR);
+  }).catch(function (err) {
+    wrap.innerHTML = "";
+    wrap.appendChild(errorBox("Patterns could not be counted", err, "#/journal/patterns"));
+  });
+}
+
 function renderJournalEditor(wrap, j, reload, opts) {
   opts = opts || {};
   wrap.innerHTML = "";
@@ -5212,7 +5814,17 @@ function renderJournalEditor(wrap, j, reload, opts) {
       if (ids.length) body.entry_ids = ids;
     }
     var call = j ? api("/api/me/journal/" + j.id, { method: "PUT", body: body }) : api("/api/me/journal", { method: "POST", body: body });
-    call.then(function () { toast("Journal saved."); reload(); })
+    call.then(function (res) {
+      if (res && res.__queued) {
+        /* Queued on this device: the sync toast already told the
+           story. Close the editor; the entry waits at the top of
+           the journal list (or dots its card) once the list next
+           loads from the server. */
+        wrap.innerHTML = "";
+        return;
+      }
+      toast("Journal saved."); reload();
+    })
       .catch(function (err) { showError(err, "That entry could not be saved."); });
   });
   wrap.appendChild(form);
@@ -5249,7 +5861,10 @@ function exportPersonalLayer() {
 function mineLensRow(lens) {
   var row = el("div", "mine-lens-row");
   var main = el("span", "mine-row-main");
-  main.appendChild(el("span", "mine-row-title", lens.name));
+  var lensTitle = el("span", "mine-row-title", lens.name);
+  var ld = wqDot("lens:" + lens.id);
+  if (ld) lensTitle.appendChild(ld);
+  main.appendChild(lensTitle);
   main.appendChild(el("span", "mine-row-desc", lensSummary(lens)));
   row.appendChild(main);
   var acts = el("div", "my-actions");
@@ -5355,8 +5970,11 @@ function viewMine() {
     favSec._badge.textContent = String(items.length);
     if (!items.length) { body.appendChild(el("p", "empty-note", "No favorites yet. Open any entry and choose Save as favorite.")); return; }
     items.slice(0, 5).forEach(function (e) {
-      body.appendChild(minePreviewRow("#/entry/" + escId(e.id), e.name,
-        (e.volume_number != null ? "Volume " + e.volume_number : "") + (e.status === "built" ? " \u00B7 Full entry" : e.status === "catalog" ? " \u00B7 Catalog entry" : "")));
+      var prow = minePreviewRow("#/entry/" + escId(e.id), e.name,
+        (e.volume_number != null ? "Volume " + e.volume_number : "") + (e.status === "built" ? " \u00B7 Full entry" : e.status === "catalog" ? " \u00B7 Catalog entry" : ""));
+      var pd = wqDot("fav:" + e.id);
+      if (pd) prow.querySelector(".mine-row-title").appendChild(pd);
+      body.appendChild(prow);
     });
   });
 
@@ -5372,8 +5990,11 @@ function viewMine() {
     colSec._badge.textContent = String(cols.length);
     if (!cols.length) { body.appendChild(el("p", "empty-note", "No collections yet. Create one from the Collections page.")); return; }
     cols.slice(0, 3).forEach(function (c) {
-      body.appendChild(minePreviewRow("#/collection/" + c.id, c.name || "Collection",
-        c.item_count != null ? c.item_count + (c.item_count === 1 ? " entry" : " entries") : (c.description || "")));
+      var crow = minePreviewRow("#/collection/" + c.id, c.name || "Collection",
+        c.item_count != null ? c.item_count + (c.item_count === 1 ? " entry" : " entries") : (c.description || ""));
+      var cd = wqDot("collection:" + c.id);
+      if (cd) crow.querySelector(".mine-row-title").appendChild(cd);
+      body.appendChild(crow);
     });
   });
 
@@ -5389,9 +6010,12 @@ function viewMine() {
     if (!notes.length) { body.appendChild(el("p", "empty-note", "No notes yet. Open any entry and write one in its My layer section.")); return; }
     notes.slice(0, 3).forEach(function (n) {
       var when = n.updated_at || n.created_at;
-      body.appendChild(minePreviewRow("#/entry/" + escId(n.entry_id),
+      var nrow = minePreviewRow("#/entry/" + escId(n.entry_id),
         (n.body || n.text || "").split("\n")[0].slice(0, 80),
-        when ? String(when).slice(0, 10) : ""));
+        when ? String(when).slice(0, 10) : "");
+      var nd2 = wqDot("note:" + n.id);
+      if (nd2) nrow.querySelector(".mine-row-title").appendChild(nd2);
+      body.appendChild(nrow);
     });
   });
 
@@ -5485,10 +6109,18 @@ function viewReading() {
         if (raw.read_at) meta.appendChild(el("span", null, "Last read " + String(raw.read_at).slice(0, 10)));
         if (typeof raw.scroll_fraction === "number") meta.appendChild(el("span", null, "Left off at " + Math.round(raw.scroll_fraction * 100) + "%"));
         if (meta.children.length) row.appendChild(meta);
+        var rdot = wqDot("read:" + e.id);
+        if (rdot) row.querySelector("h3").appendChild(rdot);
         var acts = el("div", "my-actions");
         var un = el("button", "btn btn-small", "Mark as unread"); un.type = "button";
         un.addEventListener("click", function () {
-          api("/api/me/read/" + escId(e.id), { method: "DELETE" }).then(function () {
+          api("/api/me/read/" + escId(e.id), { method: "DELETE" }).then(function (res) {
+            if (res && res.__queued) {
+              /* Queued on this device: the row leaves the list now;
+                 the counts catch up when the flush lands. */
+              row.remove();
+              return;
+            }
             toast("Marked as unread.");
             loadContinue();
             loadProgress();
@@ -5560,8 +6192,17 @@ function viewNotes() {
   setView(root, "My notes");
   api("/api/me/notes?limit=200").then(function (data) {
     var notes = asArray(data, ["notes", "results"]);
+    /* Queued new notes join their entry's group at the head, marked
+       waiting; an entry with only a waiting note gets a group too. */
+    var pendingByEntry = {};
+    wqRead().filter(function (it) { return it.method === "POST" && it.path === "/api/me/notes" && it.body && it.body.entry_id; })
+      .forEach(function (it) {
+        var eid = it.body.entry_id;
+        if (!pendingByEntry[eid]) pendingByEntry[eid] = [];
+        pendingByEntry[eid].push({ id: it.id, entry_id: eid, body: it.body.body || "", created_at: new Date(it.ts).toISOString(), __pending: true });
+      });
     wrap.innerHTML = "";
-    if (!notes.length) {
+    if (!notes.length && !Object.keys(pendingByEntry).length) {
       wrap.appendChild(el("p", "empty-note", "No notes yet. Open any entry and write your first note in its My layer section."));
       var browse = el("a", "btn", "Browse by volume"); browse.href = "#/browse";
       wrap.appendChild(browse);
@@ -5571,6 +6212,10 @@ function viewNotes() {
     notes.forEach(function (n) {
       if (!byEntry[n.entry_id]) { byEntry[n.entry_id] = []; groups.push(n.entry_id); }
       byEntry[n.entry_id].push(n);
+    });
+    Object.keys(pendingByEntry).forEach(function (eid) {
+      if (!byEntry[eid]) { byEntry[eid] = []; groups.unshift(eid); }
+      byEntry[eid] = pendingByEntry[eid].concat(byEntry[eid]);
     });
     /* Entry names for the group headers, capped so a long history
        does not fan out into hundreds of requests. */
@@ -5602,6 +6247,8 @@ function viewNotes() {
       if (when) head.appendChild(el("time", null, String(when).slice(0, 10)));
       var preview = el("span", "note-preview clamp-2", bodyText);
       head.appendChild(preview);
+      if (n.__pending) head.appendChild(syncDotEl());
+      else { var nd = wqDot("note:" + n.id); if (nd) head.appendChild(nd); }
       item.appendChild(head);
       var full = el("div", "note-full");
       full.hidden = true;
@@ -5619,7 +6266,20 @@ function viewNotes() {
         var cancelBtn = el("button", "btn btn-small btn-quiet", "Cancel"); cancelBtn.type = "button";
         cancelBtn.addEventListener("click", function () { viewNotes(); });
         saveBtn.addEventListener("click", function () {
-          api("/api/me/notes/" + n.id, { method: "PUT", body: { body: ta.value } }).then(function () {
+          api("/api/me/notes/" + n.id, { method: "PUT", body: { body: ta.value } }).then(function (res) {
+            if (res && res.__queued) {
+              /* Queued on this device: the words change here at
+                 once, and the row's dot carries the waiting state
+                 until the flush lands the edit. */
+              n.body = ta.value;
+              preview.textContent = ta.value;
+              full.innerHTML = "";
+              full.appendChild(el("p", null, ta.value));
+              full.appendChild(acts);
+              var qd = wqDot("note:" + n.id);
+              if (qd) head.appendChild(qd);
+              return;
+            }
             toast("Note updated.");
             viewNotes();
           }).catch(function (err) { showError(err, "That note could not be saved."); });
@@ -5653,7 +6313,8 @@ function viewNotes() {
         });
       });
       acts.appendChild(editBtn); acts.appendChild(delBtn);
-      full.appendChild(acts);
+      /* A waiting note has no server id yet: text only, no actions. */
+      if (!n.__pending) full.appendChild(acts);
       item.appendChild(full);
       head.addEventListener("click", function () {
         var open = full.hidden;
@@ -5756,9 +6417,12 @@ function initChrome() {
   document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") { closePreview(); closeReaderSheet(); } });
 
   var strip = document.getElementById("offlineStrip");
-  function setOffline() { strip.hidden = navigator.onLine; }
-  window.addEventListener("online", setOffline);
+  function setOffline() { paintSyncStrip(); }
+  window.addEventListener("online", function () { setOffline(); wqFlush(); });
   window.addEventListener("offline", setOffline);
+  /* The strip transports, never transacts (T-12): tapping it is
+     the reader asking for the sync attempt itself. */
+  strip.addEventListener("click", function () { wqFlush(); });
   setOffline();
 
   if ("serviceWorker" in navigator) {
@@ -5863,7 +6527,9 @@ function route() {
   if (p[0] === "collections") return viewCollections(r.params);
   if (p[0] === "collection" && p[1] && p[2] === "print") return viewCollectionPrint(p[1], r.params);
   if (p[0] === "collection" && p[1]) return viewCollection(p[1]);
+  if (p[0] === "journal" && p[1] === "patterns") return viewJournalPatterns();
   if (p[0] === "journal") return viewJournal(r.params);
+  if (p[0] === "trail" && p[1]) return viewTrail(p[1]);
   var root = el("div");
   root.appendChild(el("h1", null, "That page is not in this book"));
   root.appendChild(el("p", null, "The link may be old, or the page may not be written yet."));
@@ -5873,3 +6539,6 @@ function route() {
 window.addEventListener("hashchange", route);
 initChrome();
 route();
+/* Anything this device queued while away gets its first replay
+   attempt as the book opens. */
+wqFlush();

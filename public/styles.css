@@ -48,9 +48,26 @@ html[data-theme="cream"]{
   --caution:#5f4206; --caution-bg:#fdf3d7;
   --ok:#2d5a27; --focus:#0b5cad;
   --letter:.04em; --word:.08em;
+  /* Card 7: Cream forces the sans face. Repointing --font-body itself
+     at the UI stack is the root-level fix: body text, headings, and
+     the monogram plate all read the one variable, so nothing serif
+     survives by inheritance or by a per-component declaration. */
+  --font-body: var(--font-ui);
 }
-html[data-theme="cream"] body{ font-family: var(--font-ui); }
-html[data-theme="cream"] em, html[data-theme="cream"] i{ font-style:normal; font-weight:600; }
+/* Cream is the easy-reading mode (decision card 7): it FORCES the sans
+   face, letter-spacing .04em, word-spacing .08em, and upright text
+   everywhere, whatever the reader's other settings say. The spacing
+   and style rules carry !important because they must beat the
+   per-component tracking on kickers and labels and the inline italic
+   style the entry cards put on Latin names. Emphasis in Cream is
+   bold, never italic. The other themes are untouched by all of this:
+   every rule here is scoped to the cream theme attribute. */
+html[data-theme="cream"] *{
+  font-style:normal!important;
+  letter-spacing:.04em!important;
+  word-spacing:.08em!important;
+}
+html[data-theme="cream"] em, html[data-theme="cream"] i{ font-weight:600; }
 
 *{ box-sizing:border-box; }
 html{ font-size:var(--base); -webkit-text-size-adjust:100%; }
@@ -80,6 +97,9 @@ button, input, select, textarea{ font:inherit; color:inherit; }
 /* Offline strip: 32px, directly under the top bar, informational only. */
 .offline-strip{ background:var(--caution-bg); color:var(--caution); border-top:1px solid var(--line-soft); font-family:var(--font-ui); font-size:.85rem; }
 .offline-strip-inner{ display:flex; align-items:center; min-height:32px; max-width:72rem; margin:0 auto; padding:.15rem 1rem; }
+.offline-strip.sync-strip-action{ cursor:pointer; }
+.offline-strip.sync-strip-action .offline-strip-inner{ min-height:44px; }
+.sync-dot{ display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--muted); margin-left:.5rem; vertical-align:middle; flex:none; }
 
 .suggest{ position:absolute; top:calc(100% + 4px); left:0; right:0; background:var(--surface); border:1px solid var(--line); border-radius:10px; box-shadow:var(--shadow); z-index:50; max-height:70vh; overflow:auto; padding:.4rem; }
 .suggest h3{ font-family:var(--font-ui); font-size:.8rem; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:.6rem .5rem .2rem; }
@@ -726,3 +746,27 @@ html[data-theme="dark"] .kind-chip-on{ color:#1c1607; }
 .read-bar{ height:4px; background:var(--line-soft); border-radius:999px; margin-top:.35rem; overflow:hidden; }
 .read-bar-fill{ height:100%; background:var(--gold); border-radius:999px; }
 .reading-row{ margin:0 0 .6rem; }
+
+/* Curated trails (P6-1): the Home section and the trail view. The
+   why-line is editorial data from the trail definition, set apart as
+   a quiet gold-ruled block so it never reads as entry text. */
+.trails-home{ margin:1.6rem 0 0; }
+.trail-card{ margin:.7rem 0; }
+.trail-progress{ font-family:var(--font-ui); font-weight:700; color:var(--accent-strong); margin:.2rem 0 .8rem; }
+.trail-chips{ display:flex; flex-wrap:wrap; gap:.45rem; margin:.4rem 0 1rem; font-family:var(--font-ui); }
+.trail-chip{ display:inline-flex; align-items:center; min-height:44px; padding:.35rem .8rem; border-radius:999px; border:1px solid var(--line); background:var(--surface-2); color:var(--ink); font-family:var(--font-ui); font-size:.9rem; cursor:pointer; text-decoration:none; }
+button.trail-chip{ font-weight:600; }
+.trail-step h2{ margin:.1rem 0 .4rem; }
+.trail-why{ border-left:3px solid var(--gold); background:var(--surface-2); border-radius:0 8px 8px 0; padding:.6rem .9rem; margin:1rem 0; max-width:68ch; }
+.trail-why-label{ font-family:var(--font-ui); font-size:.8rem; text-transform:uppercase; letter-spacing:.06em; font-weight:700; color:var(--accent); margin:0 0 .25rem; }
+.trail-why p{ margin:.1rem 0; }
+
+/* Journal Patterns (P6-2): personal-layer panels of plain counts.
+   Zero-count moon phases stay listed, muted: the gap is part of the
+   record, per the spec's deliberate exception. */
+.patterns-link-row{ margin:1rem 0 0; }
+.patterns-sec{ margin:1rem 0; }
+.patterns-list{ list-style:none; margin:.4rem 0; padding:0; }
+.patterns-row{ display:flex; align-items:center; justify-content:space-between; gap:1rem; min-height:44px; padding:.3rem 0; border-top:1px solid var(--personal-line); }
+.patterns-list .patterns-row:first-child{ border-top:0; }
+.patterns-zero{ color:var(--muted); opacity:.65; }

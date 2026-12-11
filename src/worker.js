@@ -1008,6 +1008,43 @@ function hourSeries(startMs, endMs, firstRulerIdx, tz, nowMs) {
   return { hours, current };
 }
 
+// Which planetary hour contains nowMs, for the local date y/m/d whose
+// sun events are `day` (that date) and `tomorrow` (the next). The day
+// series runs sunrise to sunset and the night series sunset to the
+// next sunrise, so an instant before today's sunrise belongs to
+// neither: it sits in the PREVIOUS date's night series, which ran
+// from yesterday's sunset to today's sunrise. That table is built and
+// consulted too, so the pre-sunrise hours report their real hour (the
+// final one, n = 12, in the last stretch before sunrise) instead of
+// null. Returns { period, n } or null when no series contains the
+// instant (or hours are not being computed at all).
+function planetaryCurrent(nowMs, y, m, d, tz, lat, lon, weekdayIdx, day, tomorrow) {
+  if (nowMs === null || !day || !tomorrow) return null;
+  const firstIdx = CHALDEAN_ORDER.indexOf(DAY_RULERS[weekdayIdx]);
+  const dayHit = hourSeries(day.sunrise, day.sunset, firstIdx, tz, nowMs).current;
+  if (dayHit !== null) return { period: 'day', n: dayHit };
+  const nightHit = hourSeries(day.sunset, tomorrow.sunrise, firstIdx + 12, tz, nowMs).current;
+  if (nightHit !== null) return { period: 'night', n: nightHit };
+  if (nowMs < day.sunrise) {
+    const prevDate = new Date(Date.UTC(y, m - 1, d) - 86400000);
+    const prevWeekdayIdx = (weekdayIdx + 6) % 7;
+    const prevDay = sunForLocalDate(
+      prevDate.getUTCFullYear(),
+      prevDate.getUTCMonth() + 1,
+      prevDate.getUTCDate(),
+      tz,
+      lat,
+      lon,
+    );
+    if (prevDay) {
+      const prevFirstIdx = CHALDEAN_ORDER.indexOf(DAY_RULERS[prevWeekdayIdx]);
+      const prevNightHit = hourSeries(prevDay.sunset, day.sunrise, prevFirstIdx + 12, tz, nowMs).current;
+      if (prevNightHit !== null) return { period: 'night', n: prevNightHit };
+    }
+  }
+  return null;
+}
+
 function today(url) {
   const now = new Date();
   const params = url ? url.searchParams : new URLSearchParams();
@@ -1073,12 +1110,7 @@ function today(url) {
       body.planetary_hours = {
         day: daySeries.hours,
         night: nightSeries.hours,
-        current:
-          daySeries.current !== null
-            ? { period: 'day', n: daySeries.current }
-            : nightSeries.current !== null
-              ? { period: 'night', n: nightSeries.current }
-              : null,
+        current: planetaryCurrent(nowMs, y, m, d, tz, lat, lon, weekdayIdx, day, tomorrow),
       };
     }
   }
@@ -2022,3 +2054,9 @@ export default {
     }
   },
 };
+
+/* Test seam only (tools/e2e_local.mjs): the /api/today endpoint reads
+   the real clock, so the pre-sunrise current-hour logic is exercised
+   through these internals with fixed instants. Not part of the API;
+   no route reaches them. */
+export const __internals = { planetaryCurrent, hourSeries, sunForLocalDate };

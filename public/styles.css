@@ -568,3 +568,65 @@ html[data-theme="dark"] .toast{ background:#f0ead8; color:#1d1a13; }
 .facet-option.is-selected{ background:var(--surface-2); border-color:var(--gold); font-weight:700; }
 .facet-option:disabled{ opacity:.45; cursor:default; }
 .facet-option-count{ color:var(--muted); font-size:.88rem; font-weight:400; }
+
+/* Phase 5 Pass A: lenses, Today sheet, reading */
+/* Lens name sheet stacks above the Filters sheet it was opened from. */
+.sheet-top-backdrop{ z-index:66; }
+.sheet-top{ z-index:67; }
+.lens-sheet h2{ margin:.1rem 0 .7rem; font-size:1.25rem; }
+.lens-sheet .btn{ width:100%; margin-top:.8rem; }
+.lens-blocked{ color:var(--danger); font-family:var(--font-ui); font-size:.92rem; margin:.6rem 0 0; }
+.sheet-foot .btn + .btn{ margin-top:.5rem; }
+
+/* My lenses rail on Search (L1). min-width:0 keeps the rail's
+   min-content from stretching the search form's grid column: the
+   rail scrolls sideways inside its own box instead. */
+.lens-rail-wrap{ margin-top:.4rem; min-width:0; }
+.lens-rail{ max-width:100%; }
+.lens-rail .lens-card{ min-width:13rem; max-width:16rem; cursor:pointer; }
+.lens-card h3{ font-size:1.02rem; margin:.05rem 0 .25rem; }
+.lens-list-vertical{ display:grid; gap:.8rem; }
+.lens-list-vertical .lens-card{ cursor:pointer; }
+.lens-empty{ border:1px solid var(--line-soft); border-radius:var(--radius); background:var(--surface); padding:.7rem .9rem; }
+.lens-empty p{ margin:.15rem 0; }
+
+/* Lenses in Mine (L4) */
+.mine-lenses{ max-width:68ch; margin-top:1.4rem; }
+.mine-lens-row{ display:flex; align-items:center; gap:1rem; background:var(--personal-bg); color:var(--personal-ink); border:1.5px solid var(--personal-line); border-radius:var(--radius); padding:.7rem 1rem; margin:.6rem 0; }
+.mine-lens-row .my-actions{ margin:0 0 0 auto; }
+.lens-confirm-label{ font-family:var(--font-ui); font-weight:700; align-self:center; }
+
+/* Today card + sheet (Addendum 4) */
+.today-open{ cursor:pointer; }
+.today-more{ color:var(--muted); font-size:.88rem; }
+.today-sheet{ max-height:88vh; }
+.today-sheet h2{ margin:0; font-size:1.25rem; }
+.today-sec{ margin-top:1.1rem; }
+.today-sec h3{ margin:.2rem 0 .35rem; font-size:1.08rem; font-family:var(--font-ui); }
+.today-sec p{ margin:.25rem 0; }
+.hour-group-label{ font-family:var(--font-ui); font-size:.95rem; margin:.7rem 0 .3rem; }
+/* Planetary hours are a table, not a collapsible list: all 24 rows
+   always show (G1 exemption, T3). */
+.hour-table{ display:grid; gap:2px; }
+.hour-row{ display:flex; align-items:center; gap:.7rem; padding:.3rem .5rem; border-radius:8px; font-family:var(--font-ui); font-size:.95rem; min-height:36px; }
+.hour-n{ font-weight:700; color:var(--muted); min-width:1.4rem; text-align:right; }
+.hour-ruler{ font-weight:600; min-width:5.4rem; }
+.hour-span{ color:var(--ink-soft); }
+.hour-now{ background:var(--surface-2); box-shadow:inset 0 0 0 2px var(--gold); }
+.badge-now{ background:var(--gold); border-color:var(--gold); color:#fff8e6; }
+html[data-theme="dark"] .badge-now{ color:#1c1607; }
+.hour-note{ color:var(--muted); font-size:.9rem; margin-top:.6rem; }
+.today-personal{ background:var(--personal-bg); border:1.5px solid var(--personal-line); border-radius:var(--radius); padding:.7rem .9rem; color:var(--personal-ink); }
+.today-personal h3{ margin-top:.1rem; }
+.today-journal-card{ border-top:1px solid var(--personal-line); padding:.45rem 0 .2rem; }
+.today-journal-card a{ font-weight:600; }
+
+/* Reading (N5): the 4px gold read bar. Browse counts say "built";
+   this bar's count line says "read", keeping the two distinct. */
+.progress-row{ margin:.85rem 0; max-width:68ch; }
+.progress-top{ display:flex; align-items:baseline; justify-content:space-between; gap:1rem; font-family:var(--font-ui); }
+.progress-title{ font-weight:600; }
+.progress-count{ color:var(--muted); font-size:.9rem; white-space:nowrap; }
+.read-bar{ height:4px; background:var(--line-soft); border-radius:999px; margin-top:.35rem; overflow:hidden; }
+.read-bar-fill{ height:100%; background:var(--gold); border-radius:999px; }
+.reading-row{ margin:0 0 .6rem; }

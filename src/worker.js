@@ -1536,6 +1536,20 @@ async function markRead(env, request, userId) {
   return json({ read: true, entry_id: body.entry_id, scroll_fraction: fraction }, 200, NO_STORE);
 }
 
+// T-15 (manual path always): reading state can be removed as well as
+// marked, so an entry the reader finished with (or opened by accident)
+// can leave the Continue list. 404 when the caller has no such row,
+// which also covers cross-user guesses.
+async function unmarkRead(env, userId, entryId) {
+  const res = await env.DB.prepare(
+    'DELETE FROM reading_state WHERE user_id = ? AND entry_id = ?',
+  )
+    .bind(userId, entryId)
+    .run();
+  if (!res.meta.changes) return error(404, 'Reading state not found');
+  return json({ read: false, entry_id: entryId }, 200, NO_STORE);
+}
+
 async function continueReading(env, userId) {
   const [recentRes, progressRes] = await Promise.all([
     env.DB.prepare(
@@ -1886,6 +1900,9 @@ async function handleMe(env, request, url, segments) {
   }
   if (resource === 'read' && segments.length === 3 && method === 'POST') {
     return markRead(env, request, userId);
+  }
+  if (resource === 'read' && segments.length === 4 && method === 'DELETE') {
+    return unmarkRead(env, userId, decodeURIComponent(segments[3]));
   }
   if (resource === 'continue' && segments.length === 3 && method === 'GET') {
     return continueReading(env, userId);

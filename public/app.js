@@ -113,12 +113,25 @@ function skeletonRowList(count, listEl) {
 }
 
 /* ---------- settings: theme, font, size ---------- */
-var settings = { theme: "light", font: "serif", fontsize: "medium" };
+/* T-16b (diff-against-defaults): storage holds only the keys whose
+   values differ from the defaults, merged over them on load, so a
+   shipped improvement to a default still reaches readers who saved
+   settings long ago. Older full objects keep working: they merge the
+   same way, and the next save rewrites them sparse. */
+var SETTINGS_DEFAULTS = { theme: "light", font: "serif", fontsize: "medium" };
+var settings = Object.assign({}, SETTINGS_DEFAULTS);
 try {
   var saved = JSON.parse(localStorage.getItem("bos-settings") || "null");
   if (saved) settings = Object.assign(settings, saved);
   else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) settings.theme = "dark";
 } catch (e) { /* keep defaults */ }
+function persistSettings() {
+  var sparse = {};
+  Object.keys(SETTINGS_DEFAULTS).forEach(function (k) {
+    if (settings[k] !== SETTINGS_DEFAULTS[k]) sparse[k] = settings[k];
+  });
+  try { localStorage.setItem("bos-settings", JSON.stringify(sparse)); } catch (e) {}
+}
 function applySettings() {
   var h = document.documentElement;
   h.setAttribute("data-theme", settings.theme);
@@ -126,7 +139,7 @@ function applySettings() {
   h.setAttribute("data-fontsize", settings.fontsize);
   var meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", settings.theme === "dark" ? "#171a16" : "#f7f1e3");
-  try { localStorage.setItem("bos-settings", JSON.stringify(settings)); } catch (e) {}
+  persistSettings();
   ["theme", "font", "fontsize"].forEach(function (group) {
     document.querySelectorAll('input[name="' + group + '"]').forEach(function (r) {
       r.checked = (r.value === settings[group]);
@@ -601,6 +614,226 @@ function openImageViewer(list, startIndex, opener) {
 }
 
 /* ---------- views: home ---------- */
+/* ---------- today: almanac fetch, location, detail sheet ---------- */
+var WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+var MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+/* Planetary day rulers by weekday index (Sunday first). Mirrors the
+   Worker's DAY_RULERS so the sheet can still name the day when the
+   almanac fetch itself fails (T5). */
+var DAY_RULER_BY_WEEKDAY = ["Sun", "Moon", "Mars", "Mercury", "Jupiter", "Venus", "Saturn"];
+
+/* Location for planetary hours. Coordinates are stored on this device
+   only, and only after the reader taps "Use my location" in the Today
+   sheet: nothing is asked for uninvited (T-18), and without them the
+   hours are honestly absent, never estimated from a default sky. */
+var GEO_KEY = "bos-geo";
+function storedGeo() {
+  try {
+    var g = JSON.parse(localStorage.getItem(GEO_KEY) || "null");
+    if (g && isFinite(g.lat) && isFinite(g.lon)) return { lat: Number(g.lat), lon: Number(g.lon) };
+  } catch (e) { /* no stored location */ }
+  return null;
+}
+function saveGeo(lat, lon) {
+  try { localStorage.setItem(GEO_KEY, JSON.stringify({ lat: lat, lon: lon })); } catch (e) {}
+}
+function localDateStr(d) {
+  function p(n) { return (n < 10 ? "0" : "") + n; }
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+}
+/* Every Today fetch (Home card and sheet) carries the client's local
+   date, its UTC offset in minutes east, and the stored coordinates
+   when they exist. */
+function todayUrl(dateStr) {
+  var p = new URLSearchParams();
+  p.set("date", dateStr);
+  p.set("tz", String(-new Date().getTimezoneOffset()));
+  var g = storedGeo();
+  if (g) { p.set("lat", String(g.lat)); p.set("lon", String(g.lon)); }
+  return "/api/today?" + p.toString();
+}
+function fmtHourTime(iso) {
+  /* The API returns offset ISO strings ("2026-06-21T05:17:00-04:00");
+     the wall time is the string's own, so slice it rather than letting
+     Date reinterpret the instant in another zone. */
+  var m = String(iso || "").match(/T(\d{2}:\d{2})/);
+  return m ? m[1] : String(iso || "");
+}
+
+/* The Today detail sheet (Addendum 4, T1-T6). Opens on TODAY every
+   time (G5 reset); one step of day navigation, to tomorrow and back,
+   is all v2 allows (T1, deliberate). */
+function openTodaySheet(opener) {
+  var backdrop = el("div", "sheet-backdrop today-backdrop");
+  var sheet = el("div", "sheet today-sheet");
+  sheet.setAttribute("role", "dialog"); sheet.setAttribute("aria-modal", "true"); sheet.setAttribute("aria-label", "Today in the almanac");
+  sheet.appendChild(el("div", "sheet-handle"));
+  var head = el("div", "sheet-head");
+  var title = el("h2", null, "");
+  head.appendChild(title);
+  var swapBtn = el("button", "btn btn-quiet", "Tomorrow"); swapBtn.type = "button";
+  head.appendChild(swapBtn);
+  var closeBtn = el("button", "btn btn-quiet", "Close"); closeBtn.type = "button";
+  head.appendChild(closeBtn);
+  sheet.appendChild(head);
+  var body = el("div");
+  sheet.appendChild(body);
+  document.body.appendChild(backdrop);
+  document.body.appendChild(sheet);
+
+  var viewDate = new Date(); viewDate.setHours(0, 0, 0, 0);
+  var seq = 0;
+  function isTodayView() { return localDateStr(viewDate) === localDateStr(new Date()); }
+  function close() {
+    backdrop.remove(); sheet.remove();
+    document.removeEventListener("keydown", onKey, true);
+    if (opener && opener.focus) opener.focus();
+  }
+  function onKey(ev) { if (ev.key === "Escape") { ev.stopPropagation(); close(); } }
+  document.addEventListener("keydown", onKey, true);
+  backdrop.addEventListener("click", close);
+  closeBtn.addEventListener("click", close);
+  swapBtn.addEventListener("click", function () {
+    var d = new Date(); d.setHours(0, 0, 0, 0);
+    if (isTodayView()) d.setDate(d.getDate() + 1);
+    viewDate = d;
+    render();
+  });
+
+  function render() {
+    var mine = ++seq;
+    var dateStr = localDateStr(viewDate);
+    title.textContent = WEEKDAY_NAMES[viewDate.getDay()] + ", " + MONTH_NAMES[viewDate.getMonth()] + " " + viewDate.getDate();
+    swapBtn.textContent = isTodayView() ? "Tomorrow" : "Back to today";
+    body.innerHTML = "";
+    body.appendChild(skelLine()); body.appendChild(skelLine("mid")); body.appendChild(skelLine("short"));
+    api(todayUrl(dateStr)).then(function (t) {
+      if (mine !== seq) return;
+      paint(t, dateStr, mine);
+    }).catch(function () {
+      if (mine !== seq) return;
+      /* T5: never a blank sheet. The date and the planetary day are
+         computable on the client; the moon is honestly missing. */
+      body.innerHTML = "";
+      var sec = el("section", "today-sec");
+      sec.appendChild(el("h3", null, "Planetary day"));
+      sec.appendChild(el("p", null, DAY_RULER_BY_WEEKDAY[viewDate.getDay()] + " day"));
+      body.appendChild(sec);
+      body.appendChild(el("p", null, "Moon details could not be loaded."));
+      var retry = el("button", "btn", "Retry"); retry.type = "button";
+      retry.addEventListener("click", render);
+      body.appendChild(retry);
+    });
+  }
+
+  function paint(t, dateStr, token) {
+    body.innerHTML = "";
+    /* Moon (T2 first section). No rise/set fields exist in the API,
+       so none are shown. */
+    var moon = el("section", "today-sec");
+    moon.appendChild(el("h3", null, "Moon"));
+    if (t.moon_phase) moon.appendChild(el("p", null, t.moon_phase));
+    if (typeof t.illumination === "number") moon.appendChild(el("p", null, "Illumination: " + Math.round(t.illumination * 100) + "%"));
+    if (t.moon_sign) moon.appendChild(el("p", null, "Moon in " + t.moon_sign));
+    body.appendChild(moon);
+
+    /* Planetary day: the ruler and the day name as chips into a
+       filtered search (T6, one tap). Domain chips would need domain
+       data the API does not carry; the ruler itself is the honest
+       chip set. */
+    var day = el("section", "today-sec");
+    day.appendChild(el("h3", null, "Planetary day"));
+    if (t.planetary_day_ruler) {
+      day.appendChild(el("p", null, t.planetary_day_ruler + " day"));
+      var chips = el("p", "chip-row");
+      [t.planetary_day_ruler, t.weekday || WEEKDAY_NAMES[viewDate.getDay()]].forEach(function (name) {
+        if (!name) return;
+        var a = el("a", "tag", name);
+        a.href = "#/search?q=" + encodeURIComponent(name);
+        a.addEventListener("click", close);
+        chips.appendChild(a); chips.appendChild(document.createTextNode(" "));
+      });
+      day.appendChild(chips);
+    }
+    body.appendChild(day);
+
+    /* Planetary hours (T3). NOTE for future editors: this is a table,
+       not a collapsible list, so the G1 collapse law does not apply:
+       all 12 day hours and all 12 night hours always show. */
+    var hours = el("section", "today-sec");
+    hours.appendChild(el("h3", null, "Planetary hours"));
+    var ph = t.planetary_hours;
+    if (ph && ph.day && ph.night) {
+      [["day", "Day hours"], ["night", "Night hours"]].forEach(function (pair) {
+        hours.appendChild(el("h4", "hour-group-label", pair[1]));
+        var table = el("div", "hour-table");
+        (ph[pair[0]] || []).forEach(function (h) {
+          var row = el("div", "hour-row");
+          var isNow = isTodayView() && ph.current && ph.current.period === pair[0] && ph.current.n === h.n;
+          if (isNow) row.classList.add("hour-now");
+          row.appendChild(el("span", "hour-n", String(h.n)));
+          row.appendChild(el("span", "hour-ruler", h.ruler));
+          row.appendChild(el("span", "hour-span", fmtHourTime(h.start) + " to " + fmtHourTime(h.end)));
+          if (isNow) row.appendChild(el("span", "badge badge-now", "Now"));
+          table.appendChild(row);
+        });
+        hours.appendChild(table);
+      });
+      hours.appendChild(el("p", "hour-note", "Hours are unequal hours: daylight and night are each divided by 12, so an hour's length changes with the season."));
+    } else if (storedGeo()) {
+      hours.appendChild(el("p", null, "Planetary hours could not be counted for this date and place."));
+    } else {
+      hours.appendChild(el("p", null, "Planetary hours need your location, because they are counted from your sunrise."));
+      var geoBtn = el("button", "btn", "Use my location"); geoBtn.type = "button";
+      geoBtn.addEventListener("click", function () {
+        if (!navigator.geolocation) { toast("This device cannot share a location."); return; }
+        geoBtn.disabled = true;
+        navigator.geolocation.getCurrentPosition(function (pos) {
+          saveGeo(pos.coords.latitude, pos.coords.longitude);
+          render();
+        }, function () {
+          geoBtn.disabled = false;
+          toast("Location was not shared.");
+        });
+      });
+      hours.appendChild(geoBtn);
+    }
+    body.appendChild(hours);
+
+    /* Festivals & observances (T2) are omitted: the API carries no
+       structured festival dates yet, and the section is never
+       fabricated. It joins this sheet when the data exists. */
+
+    /* On this day in my journal (T2 last section): personal styling,
+       rendered only when entries from this month-day in earlier
+       years (or earlier this year) exist; absent entirely otherwise. */
+    apiSoft("/api/me/journal").then(function (data) {
+      if (token !== seq) return;
+      var md = dateStr.slice(5);
+      var mineEntries = asArray(data, ["journal_entries", "entries", "results"]).filter(function (j) {
+        return j.entry_date && String(j.entry_date).slice(5) === md && String(j.entry_date) < dateStr;
+      });
+      if (!mineEntries.length) return;
+      var sec = el("section", "today-sec today-personal");
+      sec.appendChild(el("p", "my-kicker", "My layer"));
+      sec.appendChild(el("h3", null, "On this day in my journal"));
+      mineEntries.forEach(function (j) {
+        var card = el("div", "today-journal-card");
+        var link = el("a", null, j.title || titleCase(j.kind || "practice"));
+        link.href = "#/journal?edit=" + j.id;
+        link.addEventListener("click", close);
+        card.appendChild(link);
+        card.appendChild(el("p", "claim-note", String(j.entry_date).slice(0, 10)));
+        sec.appendChild(card);
+      });
+      body.appendChild(sec);
+    });
+  }
+
+  render();
+  closeBtn.focus();
+}
+
 function viewHome() {
   var root = el("div");
   /* T-9 (Homepage Feel Audit): the first screenful holds exactly the
@@ -611,8 +844,18 @@ function viewHome() {
 
   var today = el("section"); today.setAttribute("aria-label", "Today");
   var strip = el("div", "today-strip framed"); strip.appendChild(el("span", null, "Loading today..."));
+  /* The card is a transport (T-12): one tap opens the Today sheet at
+     the full day. It performs no action itself. */
+  strip.classList.add("today-open");
+  strip.setAttribute("role", "button");
+  strip.setAttribute("tabindex", "0");
+  strip.setAttribute("aria-label", "Open the full day: moon, planetary day, and planetary hours");
+  strip.addEventListener("click", function () { openTodaySheet(strip); });
+  strip.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openTodaySheet(strip); }
+  });
   today.appendChild(strip); root.appendChild(today);
-  apiSoft("/api/today").then(function (t) {
+  apiSoft(todayUrl(localDateStr(new Date()))).then(function (t) {
     strip.innerHTML = "";
     if (!t || typeof t !== "object") { strip.appendChild(el("span", null, "Today: moon and timing will appear here when the almanac is connected.")); return; }
     /* Almanac line: "Friday, December 11 · New Moon · Venus day". */
@@ -624,6 +867,7 @@ function viewHome() {
       strip.appendChild(el("span", null, line));
       if (t.moon_sign) strip.appendChild(el("span", null, "Moon in " + t.moon_sign));
       if (t.festival) { var fs = el("span"); var fst = el("strong", null, "Near festival: "); fs.appendChild(fst); fs.appendChild(document.createTextNode(t.festival)); strip.appendChild(fs); }
+      strip.appendChild(el("span", "today-more", "Tap for the full day"));
       return;
     }
     var bits = [];
@@ -1054,6 +1298,22 @@ function viewEntry(id, params, opts) {
   setView(root, "Entry");
   api("/api/entries/" + escId(id)).then(function (raw) {
     renderEntry(root, normEntry(raw), params, opts.restoreY != null ? opts.restoreY : null);
+    /* Continue resume (N5): arriving with ?resume=1 restores the
+       stored scroll fraction once, after the entry has rendered. The
+       fraction itself lives in reading state; the entry payload does
+       not carry it, so it is looked up in the Continue list. */
+    if (params.get("resume") === "1" && opts.restoreY == null) {
+      apiSoft("/api/me/continue").then(function (data) {
+        var items = asArray(data, ["recently_read", "entries", "items", "results"]);
+        var hit = items.filter(function (x) { var xe = x.entry || x; return xe && xe.id === id; })[0];
+        var f = hit && typeof hit.scroll_fraction === "number" ? hit.scroll_fraction : null;
+        if (f == null || f <= 0) return;
+        window.requestAnimationFrame(function () {
+          var max = document.documentElement.scrollHeight - window.innerHeight;
+          if (max > 0) window.scrollTo(0, Math.round(f * max));
+        });
+      });
+    }
   }).catch(function (err) { root.innerHTML = ""; root.appendChild(errorBox("This entry could not be loaded", err, "#/entry/" + escId(id))); });
   /* Mark as read for the Continue reading rail. Best effort only.
      E10: the read-state POST fires once per fresh entry open, never
@@ -1829,6 +2089,140 @@ function loadCollectionPicker(box, entryId, onError) {
   }).catch(function () { box.innerHTML = ""; box.appendChild(el("p", null, "Collections could not be loaded.")); });
 }
 
+/* ---------- lenses (Addendum 3, L1-L5) ---------- */
+/* A Lens is a saved search: query + the exact Search URL filter keys
+   (+ sort), stored per user in Phase 0. Applying one is pure client
+   side URL building; POST /:id/use is only the ordering touch. */
+function lensSummary(lens) {
+  var f = (lens && lens.filters) || {};
+  var parts = [];
+  var hasFilters = Object.keys(f).some(function (k) {
+    return k !== "sort" && f[k] !== "" && f[k] != null && f[k] !== false;
+  });
+  if (lens.query) parts.push(String(lens.query));
+  ["volume", "intention", "element", "planet", "moon", "day", "tradition", "safety"].forEach(function (k) {
+    var v = f[k];
+    if (v == null || v === "" || v === false) return;
+    /* A facet that merely repeats the query word adds nothing. */
+    if (lens.query && String(v).toLowerCase() === String(lens.query).toLowerCase()) return;
+    if (k === "volume") parts.push("Volume " + toRoman(parseInt(v, 10)));
+    else if (k === "moon") parts.push("Moon: " + v);
+    else if (k === "day") parts.push("Day: " + v);
+    else if (k === "safety") parts.push("Safety: " + titleCase(v));
+    else parts.push(String(v));
+  });
+  if (f.has_image) parts.push("Has image");
+  if (f.favorites_only) parts.push("Favorites only");
+  if (!parts.length) return "Saved search";
+  /* Query alone: the summary is the query itself, in quotes (L1). */
+  if (!hasFilters && lens.query) return "\u201C" + lens.query + "\u201D";
+  return parts.join(" \u00B7 ");
+}
+function lensToParams(lens) {
+  var p = new URLSearchParams();
+  if (lens.query) p.set("q", lens.query);
+  var f = lens.filters || {};
+  Object.keys(f).forEach(function (k) {
+    var v = f[k];
+    if (v == null || v === "" || v === false) return;
+    p.set(k, v === true ? "1" : String(v));
+  });
+  return p;
+}
+function applyLens(lens, opts) {
+  opts = opts || {};
+  if (opts.touch !== false) {
+    /* L3: a Search-rail tap records the use, which is what keeps the
+       list ordered by most recently used. Mine rows deliberately call
+       with touch:false (T-15: a manual path that leaves the order
+       alone). */
+    api("/api/me/lenses/" + lens.id + "/use", { method: "POST" }).catch(function () {});
+  }
+  var qs = lensToParams(lens).toString();
+  var target = "#/search" + (qs ? "?" + qs : "");
+  if (location.hash === target) window.scrollTo(0, 0);
+  else location.hash = target;
+}
+/* Rail counts are totals fetches (limit=1), one per lens, capped at
+   the first 12 lenses and fired as one debounced batch (L1). */
+function lensResultCount(lens) {
+  var p = new URLSearchParams();
+  if (lens.query) p.set("q", lens.query);
+  var f = lens.filters || {};
+  ["volume", "intention", "element", "planet", "safety", "sort"].forEach(function (k) {
+    if (f[k]) p.set(k, String(f[k]));
+  });
+  p.set("limit", "1");
+  return apiSoft("/api/search?" + p.toString()).then(function (d) {
+    return d && typeof d.total === "number" ? d.total : null;
+  });
+}
+function renderLensRail(wrap) {
+  apiSoft("/api/me/lenses").then(function (data) {
+    if (!data) return; /* signed out or offline: no rail at all */
+    var lenses = asArray(data, ["lenses", "results"]);
+    wrap.innerHTML = "";
+    var head = el("div", "recent-head");
+    head.appendChild(el("h2", null, "My lenses"));
+    wrap.appendChild(head);
+    if (!lenses.length) {
+      /* L5: one quiet card, exact lines, no button. The creation path
+         lives in the Filters sheet and the card says so. */
+      var empty = el("div", "lens-empty");
+      empty.appendChild(el("p", null, "No lenses yet. A Lens is a saved search you can reopen in one tap."));
+      empty.appendChild(el("p", null, "Save one from Filters after any search."));
+      wrap.appendChild(empty);
+      return;
+    }
+    /* L4: past 12 lenses the rail rests as a vertical list. */
+    var rail = el("div", lenses.length >= 13 ? "lens-list-vertical" : "rail lens-rail");
+    var countJobs = [];
+    lenses.forEach(function (lens, i) {
+      var card = el("article", "card lens-card");
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("aria-label", "Apply lens " + lens.name);
+      card.appendChild(el("h3", null, lens.name));
+      card.appendChild(el("p", "summary", lensSummary(lens)));
+      var count = el("p", "meta-row", "");
+      card.appendChild(count);
+      function go() { applyLens(lens); }
+      card.addEventListener("click", go);
+      card.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); }
+      });
+      rail.appendChild(card);
+      if (i < 12) countJobs.push([lens, count]);
+    });
+    wrap.appendChild(rail);
+    if (countJobs.length) {
+      window.setTimeout(function () {
+        countJobs.forEach(function (job) {
+          lensResultCount(job[0]).then(function (n) {
+            if (n != null) job[1].textContent = n + (n === 1 ? " result" : " results");
+          });
+        });
+      }, 250);
+    }
+  });
+}
+
+/* T-16a for lenses: a delete from Mine is instant in the UI with a 5
+   second Undo in the toast; the DELETE is sent only when the window
+   lapses, or at once if the reader navigates away (route flushes). */
+var pendingLensDeletes = {};
+function performLensDelete(id) {
+  return api("/api/me/lenses/" + id, { method: "DELETE" });
+}
+function flushPendingLensDeletes() {
+  Object.keys(pendingLensDeletes).forEach(function (id) {
+    var p = pendingLensDeletes[id];
+    delete pendingLensDeletes[id];
+    window.clearTimeout(p.timer);
+    performLensDelete(id).catch(function () { /* view is gone; nothing to restore into */ });
+  });
+}
+
 /* ---------- views: search ---------- */
 /* Search, rebuilt to Nuance Addendum 3. The frozen /api/search payload
    (entrySummary) carries no per-entry correspondences, intentions,
@@ -1933,6 +2327,12 @@ function viewSearch(params, opts) {
   suggestWrap.appendChild(suggest);
   form.appendChild(suggestWrap);
   attachAutocomplete(q, suggest);
+
+  /* My lenses (L1): directly under the search input, before Recent
+     searches. */
+  var lensRailWrap = el("div", "lens-rail-wrap");
+  form.appendChild(lensRailWrap);
+  renderLensRail(lensRailWrap);
 
   /* Recent searches live under the input, only while no query is
      present (S8). */
@@ -2093,7 +2493,17 @@ function viewSearch(params, opts) {
     var foot = el("div", "sheet-foot");
     var applyBtn = el("button", "btn btn-primary glow-action", "Show " + (displayTotal != null ? displayTotal : 0) + " results");
     applyBtn.type = "button";
-    foot.appendChild(applyBtn); sheet.appendChild(foot);
+    foot.appendChild(applyBtn);
+    /* L2: saving this view as a Lens lives in the Filters sheet
+       footer, under the exact name. It captures the sheet's draft
+       facets plus the current query and sort. */
+    var lensBtn = el("button", "btn", "Save this view as a Lens");
+    lensBtn.type = "button";
+    foot.appendChild(lensBtn);
+    var lensMsg = el("p", "lens-blocked", "");
+    lensMsg.hidden = true;
+    foot.appendChild(lensMsg);
+    sheet.appendChild(foot);
     root.appendChild(backdrop); root.appendChild(sheet);
 
     var draft = {};
@@ -2227,6 +2637,90 @@ function viewSearch(params, opts) {
         facetKeys.forEach(function (k) { if (draft[k]) p.set(k, draft[k]); });
       });
     });
+
+    /* The Lens name sheet (L2/L3): asks only for a name, prefilled
+       with the auto-summary. When the name matches an existing Lens,
+       the primary action becomes Replace and saving updates that
+       Lens instead of duplicating it. */
+    function draftLensFilters() {
+      var f = {};
+      facetKeys.forEach(function (k) { if (draft[k]) f[k] = draft[k]; });
+      f.sort = sort;
+      return f;
+    }
+    lensBtn.addEventListener("click", function () {
+      var hasFacet = facetKeys.some(function (k) { return draft[k]; });
+      if (!params.get("q") && !hasFacet) {
+        lensMsg.textContent = "Add a search or a filter first.";
+        lensMsg.hidden = false;
+        return;
+      }
+      lensMsg.hidden = true;
+      apiSoft("/api/me/lenses").then(function (data) {
+        var existing = data ? asArray(data, ["lenses", "results"]) : [];
+        openLensNameSheet(existing);
+      });
+    });
+    function openLensNameSheet(existing) {
+      var bd = el("div", "sheet-backdrop sheet-top-backdrop");
+      var sh = el("div", "sheet lens-sheet sheet-top");
+      sh.setAttribute("role", "dialog"); sh.setAttribute("aria-modal", "true"); sh.setAttribute("aria-label", "Save as a Lens");
+      sh.appendChild(el("div", "sheet-handle"));
+      sh.appendChild(el("h2", null, "Save as a Lens"));
+      var err = el("p", "my-error"); err.hidden = true; err.setAttribute("role", "alert");
+      sh.appendChild(err);
+      var filters = draftLensFilters();
+      var lab = el("label", "field", "Lens name");
+      var inp = el("input"); inp.type = "text";
+      inp.value = lensSummary({ query: params.get("q") || null, filters: filters });
+      lab.appendChild(inp); sh.appendChild(lab);
+      var saveBtn = el("button", "btn btn-primary glow-action", "Save Lens"); saveBtn.type = "button";
+      sh.appendChild(saveBtn);
+      function matchFor() {
+        var name = inp.value.trim().toLowerCase();
+        if (!name) return null;
+        return existing.filter(function (l) { return String(l.name || "").trim().toLowerCase() === name; })[0] || null;
+      }
+      function paintSave() {
+        var m = matchFor();
+        saveBtn.textContent = m ? "Replace '" + m.name + "'" : "Save Lens";
+      }
+      inp.addEventListener("input", paintSave);
+      paintSave();
+      function closeName() { bd.remove(); sh.remove(); }
+      bd.addEventListener("click", closeName);
+      sh.addEventListener("keydown", function (ev) { if (ev.key === "Escape") { ev.stopPropagation(); closeName(); } });
+      saveBtn.addEventListener("click", function () {
+        var name = inp.value.trim();
+        if (!name) { err.textContent = "Give the Lens a name first."; err.hidden = false; return; }
+        var m = matchFor();
+        var payload = { name: name, query: params.get("q") || null, filters: filters };
+        var call = m
+          ? api("/api/me/lenses/" + m.id, { method: "PUT", body: payload })
+          : api("/api/me/lenses", { method: "POST", body: payload });
+        call.then(function () {
+          toast("Lens saved.");
+          closeName();
+          closeSheet();
+          /* Land on the view that was just saved, and repaint the
+             rail: when the saved view equals the current URL the
+             navigation is a no-op and nothing else would refresh it. */
+          renderLensRail(lensRailWrap);
+          navigate(function (p) {
+            facetKeys.forEach(function (k) { p.delete(k); });
+            facetKeys.forEach(function (k) { if (draft[k]) p.set(k, draft[k]); });
+          });
+        }).catch(function (e2) {
+          /* T-13: the server's own reason, verbatim, inline. */
+          err.textContent = e2 && e2.fromServer ? e2.serverMessage : "That Lens could not be saved.";
+          err.hidden = false;
+        });
+      });
+      document.body.appendChild(bd);
+      document.body.appendChild(sh);
+      inp.focus();
+      inp.select();
+    }
     function openSheet() {
       facetKeys.forEach(function (k) { draft[k] = params.get(k) || ""; });
       paintSelections(); refreshN();
@@ -3554,6 +4048,62 @@ function exportPersonalLayer() {
   }).catch(function () { toast("Export could not be completed just now."); });
 }
 
+/* One lens row in Mine. Apply here never POSTs /use: the Mine list
+   order is the reader's own business (T-15), while Search-rail taps
+   are what feed most-recently-used. Delete asks inline (L4), then
+   follows the held-delete Undo pattern (T-16a). */
+function mineLensRow(lens) {
+  var row = el("div", "mine-lens-row");
+  var main = el("span", "mine-row-main");
+  main.appendChild(el("span", "mine-row-title", lens.name));
+  main.appendChild(el("span", "mine-row-desc", lensSummary(lens)));
+  row.appendChild(main);
+  var acts = el("div", "my-actions");
+  row.appendChild(acts);
+  function paintActions() {
+    acts.innerHTML = "";
+    var apply = el("button", "btn btn-small", "Apply"); apply.type = "button";
+    apply.addEventListener("click", function () { applyLens(lens, { touch: false }); });
+    acts.appendChild(apply);
+    var del = el("button", "btn btn-small btn-danger", "Delete"); del.type = "button";
+    del.addEventListener("click", function () {
+      acts.innerHTML = "";
+      acts.appendChild(el("span", "lens-confirm-label", "Delete?"));
+      var yes = el("button", "btn btn-small btn-danger", "Yes"); yes.type = "button";
+      yes.addEventListener("click", function () { startLensDelete(lens, row); });
+      var keep = el("button", "btn btn-small", "Keep"); keep.type = "button";
+      keep.addEventListener("click", paintActions);
+      acts.appendChild(yes); acts.appendChild(keep);
+    });
+    acts.appendChild(del);
+  }
+  paintActions();
+  return row;
+}
+function startLensDelete(lens, row) {
+  row.remove();
+  var pending = { timer: null };
+  pendingLensDeletes[lens.id] = pending;
+  pending.timer = window.setTimeout(function () {
+    delete pendingLensDeletes[lens.id];
+    performLensDelete(lens.id).catch(function (err) {
+      toast(err && err.fromServer ? err.serverMessage : "That Lens could not be removed.");
+      if ((location.hash || "").indexOf("#/mine") === 0) viewMine();
+    });
+  }, 5000);
+  toast("Lens removed.", {
+    actionLabel: "Undo",
+    duration: 5000,
+    onAction: function () {
+      window.clearTimeout(pending.timer);
+      delete pendingLensDeletes[lens.id];
+      /* The delete was never sent, so the Lens simply stays; only
+         repaint when Mine is still the surface on screen. */
+      if ((location.hash || "").indexOf("#/mine") === 0) viewMine();
+    }
+  });
+}
+
 function viewMine() {
   var root = el("div", "mine-hub");
   root.appendChild(el("p", "my-kicker", "My layer"));
@@ -3582,6 +4132,40 @@ function viewMine() {
       count.textContent = n + " " + r.noun;
     });
   });
+  /* Reading row: its count comes from the progress endpoint's global
+     block, not the list-length pattern the other rows use. */
+  var readRow = el("a", "mine-row"); readRow.href = "#/reading";
+  var readMain = el("span", "mine-row-main");
+  readMain.appendChild(el("span", "mine-row-title", "Reading"));
+  readMain.appendChild(el("span", "mine-row-desc", "Where you left off, and how much of each volume you have read."));
+  readRow.appendChild(readMain);
+  var readCount = el("span", "mine-row-count", "");
+  readRow.appendChild(readCount);
+  list.appendChild(readRow);
+  apiSoft("/api/me/progress").then(function (data) {
+    if (data && data.global) readCount.textContent = data.global.total_read + " of " + data.global.total_built + " read";
+  });
+
+  /* Lenses in Mine (L4): the management home. Rows apply WITHOUT the
+     /use touch (T-15), and Delete is an inline confirm followed by
+     the T-16a held-delete Undo treatment. */
+  var lensSec = el("section", "mine-lenses");
+  lensSec.appendChild(el("h2", null, "My lenses"));
+  var lensBox = el("div");
+  lensBox.appendChild(el("p", "loading", "Loading your lenses..."));
+  lensSec.appendChild(lensBox);
+  root.appendChild(lensSec);
+  apiSoft("/api/me/lenses").then(function (data) {
+    lensBox.innerHTML = "";
+    if (!data) { lensBox.appendChild(el("p", "empty-note", "Your lenses could not be loaded.")); return; }
+    var lenses = asArray(data, ["lenses", "results"]);
+    if (!lenses.length) {
+      lensBox.appendChild(el("p", "empty-note", "No lenses yet. A Lens is a saved search you can reopen in one tap. Save one from Filters after any search."));
+      return;
+    }
+    lenses.forEach(function (lens) { lensBox.appendChild(mineLensRow(lens)); });
+  });
+
   var exportBox = el("div", "mine-export");
   exportBox.appendChild(el("p", null, "Your notes can never be stranded here. Export any time."));
   var expBtn = el("button", "btn", "Download my personal layer (JSON)"); expBtn.type = "button";
@@ -3589,6 +4173,104 @@ function viewMine() {
   exportBox.appendChild(expBtn);
   root.appendChild(exportBox);
   setView(root, "Mine");
+}
+
+/* ---------- views: reading (N5 + T-15) ---------- */
+/* Per-volume read progress and the Continue list. Read state is a
+   derived fact (T-14): both sections read it fresh from the API, and
+   Mark as unread removes the row outright rather than flagging it. */
+function viewReading() {
+  var root = el("div", "mine-hub");
+  root.appendChild(el("p", "my-kicker", "My layer"));
+  root.appendChild(el("h1", null, "Reading"));
+  root.appendChild(el("p", "measure", "What you have opened, where you left off, and how much of each volume you have read. Only you see this."));
+
+  var contSec = el("section");
+  contSec.appendChild(el("h2", null, "Continue reading"));
+  var contBox = el("div");
+  contBox.appendChild(el("p", "loading", "Loading your place in the book..."));
+  contSec.appendChild(contBox);
+  root.appendChild(contSec);
+
+  var progSec = el("section");
+  progSec.appendChild(el("h2", null, "Progress by volume"));
+  var progBox = el("div");
+  progBox.appendChild(el("p", "loading", "Loading your progress..."));
+  progSec.appendChild(progBox);
+  root.appendChild(progSec);
+  setView(root, "Reading");
+
+  function loadContinue() {
+    api("/api/me/continue").then(function (data) {
+      var items = asArray(data, ["recently_read", "entries", "items", "results"]);
+      contBox.innerHTML = "";
+      if (!items.length) {
+        contBox.appendChild(el("p", "empty-note", "Nothing in progress. Open any entry and it will wait for you here."));
+        return;
+      }
+      items.forEach(function (raw) {
+        var e = normEntry(raw.entry || raw);
+        if (!e || !e.id) return;
+        var row = el("article", "card reading-row");
+        var h = el("h3");
+        var a = el("a", null, e.name);
+        a.href = "#/entry/" + escId(e.id) + "?resume=1";
+        h.appendChild(a); row.appendChild(h);
+        var meta = el("div", "meta-row");
+        if (e.volume_number != null) meta.appendChild(el("span", null, "Volume " + e.volume_number + (e.volume_title ? ": " + e.volume_title : "")));
+        if (raw.read_at) meta.appendChild(el("span", null, "Last read " + String(raw.read_at).slice(0, 10)));
+        if (typeof raw.scroll_fraction === "number") meta.appendChild(el("span", null, "Left off at " + Math.round(raw.scroll_fraction * 100) + "%"));
+        if (meta.children.length) row.appendChild(meta);
+        var acts = el("div", "my-actions");
+        var un = el("button", "btn btn-small", "Mark as unread"); un.type = "button";
+        un.addEventListener("click", function () {
+          api("/api/me/read/" + escId(e.id), { method: "DELETE" }).then(function () {
+            toast("Marked as unread.");
+            loadContinue();
+            loadProgress();
+          }).catch(function (err) {
+            /* T-13: the server's reason, not a generic line. */
+            toast(err && err.fromServer ? err.serverMessage : "That change could not be saved.");
+          });
+        });
+        acts.appendChild(un);
+        row.appendChild(acts);
+        contBox.appendChild(row);
+      });
+    }).catch(function (err) { contBox.innerHTML = ""; contBox.appendChild(errorBox("Continue reading could not be loaded", err, "#/reading")); });
+  }
+
+  function loadProgress() {
+    api("/api/me/progress").then(function (data) {
+      var vols = asArray(data, ["volumes", "results"]);
+      progBox.innerHTML = "";
+      if (data && data.global) {
+        progBox.appendChild(el("p", null, data.global.total_read + " of " + data.global.total_built + " full entries read across the book (" + data.global.percent_read + "%)."));
+      }
+      if (!vols.length) { progBox.appendChild(el("p", "empty-note", "No reading progress yet.")); return; }
+      vols.forEach(function (v) {
+        var row = el("div", "progress-row");
+        var top = el("div", "progress-top");
+        top.appendChild(el("span", "progress-title", "Volume " + toRoman(v.volume_number) + " \u00B7 " + v.title));
+        /* N5: the count line says "read"; the Browse bar says "built".
+           The labels keep the two bars from being mistaken for each
+           other. */
+        top.appendChild(el("span", "progress-count", v.read_entries + " of " + v.built_entries + " read"));
+        row.appendChild(top);
+        var bar = el("div", "read-bar");
+        bar.setAttribute("role", "img");
+        bar.setAttribute("aria-label", v.percent_read + "% read of Volume " + toRoman(v.volume_number));
+        var fill = el("div", "read-bar-fill");
+        fill.style.width = v.percent_read + "%";
+        bar.appendChild(fill);
+        row.appendChild(bar);
+        progBox.appendChild(row);
+      });
+    }).catch(function (err) { progBox.innerHTML = ""; progBox.appendChild(errorBox("Your progress could not be loaded", err, "#/reading")); });
+  }
+
+  loadContinue();
+  loadProgress();
 }
 
 function viewNotes() {
@@ -3724,7 +4406,7 @@ function tabForRoute(p) {
     case "browse": case "volume": case "entry": case "atlas": return "browse";
     case "search": return "search";
     case "journal": return "journal";
-    case "mine": case "favorites": case "collections": case "notes": return "mine";
+    case "mine": case "favorites": case "collections": case "notes": case "reading": return "mine";
     default: return "home";
   }
 }
@@ -3772,6 +4454,10 @@ function parseHash() {
 }
 function route() {
   flushPendingNoteDeletes();
+  flushPendingLensDeletes();
+  /* The Today sheet and the Lens name sheet live on document.body;
+     a navigation ends them. */
+  document.querySelectorAll(".today-sheet, .today-backdrop, .lens-sheet, .sheet-top-backdrop").forEach(function (n) { n.remove(); });
   saveScrollFor(lastHashSeen);
   var wasPop = navWasPop;
   navWasPop = false;
@@ -3798,6 +4484,7 @@ function route() {
   if (p[0] === "materials") return viewMaterials();
   if (p[0] === "atlas" && p[1]) return viewAtlas(p.slice(1).join("/"), r.params);
   if (p[0] === "mine") return viewMine();
+  if (p[0] === "reading") return viewReading();
   if (p[0] === "notes") return viewNotes();
   if (p[0] === "favorites") return viewFavorites();
   if (p[0] === "collections") return viewCollections(r.params);

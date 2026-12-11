@@ -215,6 +215,17 @@ check('progress returns per-volume aggregates + global', Array.isArray(r.body.vo
 check('progress counts built entries as denominator', r.body.volumes.every((v) => v.built_entries <= v.total_entries && v.percent_read <= 100));
 r = await call(`/api/me/lenses/${lensId}`, { method: 'DELETE', user: A });
 check('A deletes own lens', r.status === 200 && r.body.deleted === true);
+// Unmark read (T-15 manual path): A read V1-FND-001 above with a fraction.
+r = await call('/api/me/read/V1-FND-001', { method: 'DELETE', user: B });
+check('B cannot unmark A read state (404)', r.status === 404);
+r = await call('/api/me/read/V16-WRK-001', { method: 'DELETE', user: A });
+check('unmarking an entry never read is 404', r.status === 404);
+r = await call('/api/me/read/V1-FND-001', { method: 'DELETE', user: A });
+check('A unmarks read', r.status === 200 && r.body.read === false && r.body.entry_id === 'V1-FND-001', JSON.stringify(r.body).slice(0, 120));
+r = await call('/api/me/continue', { user: A });
+check('continue drops the unmarked entry', !(r.body.recently_read || []).some((x) => x.id === 'V1-FND-001'));
+r = await call('/api/me/progress', { user: A });
+check('progress reflects the unmark (nothing read)', r.body.global?.total_read === 0, JSON.stringify(r.body.global || {}));
 r = await call('/api/me/export', { user: A });
 check('A export contains A note', JSON.stringify(r.body).includes('Kyle note on Samigina'));
 r = await call('/api/me/export', { user: B });

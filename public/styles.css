@@ -98,6 +98,18 @@ button, input, select, textarea{ font:inherit; color:inherit; }
 .main{ max-width:72rem; margin:0 auto; padding:1rem 1rem 3rem; }
 .measure{ max-width:68ch; }
 .loading, .empty-note{ color:var(--muted); }
+
+/* Skeleton loading states: exact-layout blocks shown from first paint.
+   The pulse is disabled by the global prefers-reduced-motion rule below. */
+@keyframes skel-pulse{ from{ opacity:1; } to{ opacity:.5; } }
+.skel{ background:var(--surface-2); border:1px solid var(--line-soft); border-radius:8px; animation:skel-pulse 1.15s ease-in-out infinite alternate; }
+.skel-line{ height:1rem; margin:.55rem 0; }
+.skel-line.short{ width:45%; }
+.skel-line.mid{ width:70%; }
+.skel-title{ height:2.1rem; width:55%; margin:.3rem 0 .8rem; }
+.skel-plate{ aspect-ratio:4 / 3; width:100%; max-width:34rem; margin:1rem 0; }
+.skel-card{ padding:.9rem 1rem; }
+.skel-row{ height:3.4rem; }
 h1{ font-size:1.9rem; line-height:1.2; margin:.2rem 0 .5rem; }
 h2{ font-size:1.4rem; line-height:1.25; margin:1.6rem 0 .6rem; }
 h3{ font-size:1.12rem; line-height:1.3; margin:1.1rem 0 .4rem; }
@@ -149,6 +161,7 @@ a.tag:hover{ border-color:var(--accent); }
 .volume-item .v-num{ font-family:var(--font-ui); font-size:.8rem; text-transform:uppercase; letter-spacing:.06em; color:var(--accent); font-weight:700; }
 .volume-item .v-title{ font-size:1.15rem; font-weight:700; display:block; margin:.15rem 0; }
 .volume-item .v-count{ color:var(--muted); font-family:var(--font-ui); font-size:.85rem; }
+.volume-intro{ color:var(--ink-soft); max-width:68ch; margin:.2rem 0 .8rem; }
 
 /* Entry page */
 .breadcrumb{ font-family:var(--font-ui); font-size:.9rem; color:var(--muted); margin-bottom:.6rem; }
@@ -259,6 +272,11 @@ label.field[hidden]{ display:none; }
 .atlas-svg{ background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); width:100%; height:auto; }
 .atlas-svg text{ font-family:var(--font-ui); font-size:12px; fill:var(--ink); }
 .atlas-svg .node{ cursor:pointer; }
+/* Atlas colors come from theme tokens so the map themes with the page. */
+.atlas-svg .atlas-edge{ stroke:var(--gold); stroke-width:1.5; }
+.atlas-svg .atlas-hub{ fill:var(--surface-2); stroke:var(--accent); stroke-width:2; stroke-dasharray:6 3; }
+.atlas-svg .atlas-node-dot{ fill:var(--bg-soft); stroke:var(--accent); stroke-width:2; }
+.atlas-svg .atlas-center-dot{ fill:var(--accent); }
 .toggle-row{ display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin:.6rem 0; font-family:var(--font-ui); }
 
 /* Prev next, footer, toast */
@@ -270,7 +288,7 @@ label.field[hidden]{ display:none; }
 .site-footer nav a{ min-height:44px; display:inline-flex; align-items:center; }
 .footer-note{ max-width:72rem; margin:0 auto .7rem; color:var(--muted); font-size:.92rem; }
 .site-footer .btn{ margin-left:max(0px, calc(50vw - 36rem)); }
-.toast{ position:fixed; left:50%; bottom:5.5rem; transform:translateX(-50%); background:var(--ink); color:var(--bg); padding:.7rem 1rem; border-radius:10px; z-index:70; font-family:var(--font-ui); box-shadow:var(--shadow); max-width:calc(100vw - 2rem); }
+.toast{ position:fixed; left:50%; bottom:calc(16px + env(safe-area-inset-bottom)); transform:translateX(-50%); background:var(--ink); color:var(--bg); padding:.7rem 1rem; border-radius:10px; z-index:70; font-family:var(--font-ui); box-shadow:var(--shadow); max-width:calc(100vw - 2rem); }
 html[data-theme="dark"] .toast{ background:#f0ead8; color:#1d1a13; }
 .error-box{ background:var(--danger-bg); border:1.5px solid var(--danger); border-radius:var(--radius); padding:1rem; max-width:68ch; }
 .error-box h2{ margin-top:0; }

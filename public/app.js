@@ -46,6 +46,39 @@ function api(path, opts) {
 }
 function apiSoft(path) { return api(path).catch(function () { return null; }); }
 
+/* ---------- skeleton loading states (exact layout, from first paint) ---------- */
+function skelLine(cls) { return el("div", "skel skel-line" + (cls ? " " + cls : "")); }
+function skeletonEntry() {
+  var wrap = el("div");
+  wrap.setAttribute("role", "status");
+  wrap.appendChild(el("span", "visually-hidden", "Opening this entry..."));
+  var title = el("div", "skel skel-title"); wrap.appendChild(title);
+  var plate = el("div", "skel skel-plate"); wrap.appendChild(plate);
+  wrap.appendChild(skelLine());
+  wrap.appendChild(skelLine());
+  wrap.appendChild(skelLine("mid"));
+  wrap.appendChild(skelLine("short"));
+  return wrap;
+}
+function skeletonCardList(count, listEl) {
+  for (var i = 0; i < count; i++) {
+    var li = el("li");
+    var card = el("div", "card skel-card");
+    var t = el("div", "skel skel-line mid"); card.appendChild(t);
+    card.appendChild(skelLine());
+    card.appendChild(skelLine("short"));
+    li.appendChild(card);
+    listEl.appendChild(li);
+  }
+}
+function skeletonRowList(count, listEl) {
+  for (var i = 0; i < count; i++) {
+    var li = el("li");
+    li.appendChild(el("div", "skel skel-row"));
+    listEl.appendChild(li);
+  }
+}
+
 /* ---------- settings: theme, font, size ---------- */
 var settings = { theme: "light", font: "serif", fontsize: "medium" };
 try {
@@ -459,7 +492,8 @@ function viewHome() {
 
   var volSection = el("section"); volSection.id = "volumes";
   volSection.appendChild(el("h2", null, "Browse by Volume"));
-  var list = el("ul", "volume-grid"); list.appendChild(el("li", null, "Loading volumes..."));
+  var list = el("ul", "volume-grid");
+  for (var si = 0; si < 4; si++) { var sli = el("li"); sli.appendChild(el("div", "skel skel-row")); list.appendChild(sli); }
   volSection.appendChild(list); root.appendChild(volSection);
   setView(root, "Home");
   api("/api/volumes").then(function (data) {
@@ -480,6 +514,26 @@ function viewHome() {
 }
 
 /* ---------- views: volume ---------- */
+var VOLUME_INTROS = {
+  1: "Foundations covers the basic vocabulary, tools, and ideas the rest of the book builds on.",
+  2: "Gods & Beings gathers deities and powers from the world's traditions, one entry each.",
+  3: "Plants covers herbs, trees, and fungi, with their parts, preparations, and safety notes.",
+  4: "Crystals & Minerals covers stones and minerals, their properties, and how to handle them safely.",
+  5: "Natural World covers landscapes, waters, weather, and the materials of the land itself.",
+  6: "Colors, Pigments & Dyes covers colors and the pigments and dyes that make them.",
+  7: "Astronomy, Astrology & Timing covers the sky, the calendar, and choosing the right moment.",
+  8: "Sacred Space covers places of power, temples, and the ground people set apart.",
+  9: "Animals covers wild and domestic creatures and the mythical ones, and what they have meant.",
+  10: "Dreams & Sleep covers dream motifs, sleep states, and the traditions that interpret them.",
+  11: "Calendars & Festivals covers the year's turning points, historical and modern.",
+  12: "Symbols, Numbers & Scripts covers signs, runes, alphabets, and meaningful numbers.",
+  13: "Divination covers tarot, runes, I Ching, geomancy, and the other systems for asking questions.",
+  14: "Practical Craft & Safety covers hands-on skills, safety, and the legal and ethical ground rules.",
+  15: "Expanded & Cross-Disciplinary covers topics that bridge the book's volumes and the wider world.",
+  16: "Workings is the library of complete workings, organized by what they are for.",
+  17: "Formulary collects recipes and preparations: oils, washes, powders, inks, and more.",
+  18: "Spirits & the Dead covers spirits, angels, demons, and the honored dead."
+};
 function viewVolume(num, params) {
   var root = el("div");
   var bc = el("nav", "breadcrumb"); bc.setAttribute("aria-label", "Breadcrumb");
@@ -487,8 +541,10 @@ function viewVolume(num, params) {
   bc.appendChild(document.createTextNode(" \u203A Volume " + num));
   root.appendChild(bc);
   var h = el("h1", null, "Volume " + num); root.appendChild(h);
+  if (VOLUME_INTROS[num]) root.appendChild(el("p", "volume-intro", VOLUME_INTROS[num]));
   var status = el("p", "loading", "Loading entries..."); root.appendChild(status);
   var list = el("ul", "card-list card-list-compact"); root.appendChild(list);
+  skeletonRowList(5, list);
   var pager = el("div", "prev-next"); root.appendChild(pager);
   setView(root, "Volume " + num);
   var offset = parseInt(params.get("offset") || "0", 10) || 0;
@@ -504,6 +560,7 @@ function viewVolume(num, params) {
     var items = asArray(data, ["entries", "items", "results"]);
     var total = (data && typeof data === "object" && data.total != null) ? data.total : null;
     status.remove();
+    list.innerHTML = "";
     if (!items.length) { list.appendChild(el("li", "empty-note", "No entries in this volume yet.")); return; }
     var byCat = {};
     items.forEach(function (e) { var c = (normEntry(e) || {}).category || ""; (byCat[c] = byCat[c] || []).push(e); });
@@ -516,13 +573,13 @@ function viewVolume(num, params) {
       var next = el("a", null, "More entries"); next.href = "#/volume/" + num + "?offset=" + (offset + limit); pager.appendChild(next);
     }
     if (total != null) root.insertBefore(el("p", "meta-row", "Showing " + (offset + 1) + " to " + (offset + items.length) + " of " + total), list);
-  }).catch(function (err) { status.replaceWith(errorBox("This volume could not be loaded", err, "#/volume/" + num)); });
+  }).catch(function (err) { list.innerHTML = ""; status.replaceWith(errorBox("This volume could not be loaded", err, "#/volume/" + num)); });
 }
 
 /* ---------- views: entry ---------- */
 function viewEntry(id) {
   var root = el("div");
-  root.appendChild(el("p", "loading", "Opening this entry..."));
+  root.appendChild(skeletonEntry());
   setView(root, "Entry");
   api("/api/entries/" + escId(id)).then(function (raw) {
     renderEntry(root, normEntry(raw));
@@ -589,7 +646,7 @@ function renderEntry(root, e) {
     var statusCard = el("section", "status-card");
     statusCard.setAttribute("aria-label", "Catalog record");
     statusCard.appendChild(el("h2", null, "Catalog record"));
-    statusCard.appendChild(el("p", null, "The full entry for " + e.name + " is still being written. This page holds its place in the book. Your notes, favorites, and journal links on this page already work, and the full text will appear here when it is ready."));
+    statusCard.appendChild(el("p", null, "This entry is in the catalog. Its full text, sources and connections are in preparation. Your notes, favorites, and journal links on this page already work."));
     root.appendChild(statusCard);
   } else if (e.status === "duplicate") {
     var dupCard = el("section", "status-card");
@@ -988,6 +1045,7 @@ function viewSearch(params) {
   var status = el("p", "loading", "Searching...");
   var list = el("ul", "card-list");
   root.appendChild(status); root.appendChild(list);
+  skeletonCardList(3, list);
   setView(root, "Search");
   fillFacets(filterPanel, params);
   var query = new URLSearchParams();
@@ -996,10 +1054,11 @@ function viewSearch(params) {
     var items = asArray(data, ["results", "entries", "items"]);
     var total = data && data.total != null ? data.total : items.length;
     status.remove();
+    list.innerHTML = "";
     if (!items.length) { list.appendChild(noResultsItem(data, params)); return; }
     list.parentNode.insertBefore(el("p", "meta-row", total + (total === 1 ? " result" : " results")), list);
     items.forEach(function (e) { var li = el("li"); li.appendChild(entryCard(e)); list.appendChild(li); });
-  }).catch(function (err) { status.replaceWith(errorBox("Search could not be completed", err, location.hash)); });
+  }).catch(function (err) { list.innerHTML = ""; status.replaceWith(errorBox("Search could not be completed", err, location.hash)); });
 }
 function noResultsItem(data, params) {
   var li = el("li");
@@ -1330,7 +1389,7 @@ function buildAtlasSvg(center, byId, edges, centerId) {
     var line = document.createElementNS(NS, "line");
     line.setAttribute("x1", cx); line.setAttribute("y1", cy);
     line.setAttribute("x2", cx + 200 * Math.cos(ang)); line.setAttribute("y2", cy + 150 * Math.sin(ang));
-    line.setAttribute("stroke", "#8a7a4d"); line.setAttribute("stroke-width", "1.5");
+    line.setAttribute("class", "atlas-edge");
     svg.appendChild(line);
   });
   neighbors.forEach(function (nid, i) {
@@ -1349,8 +1408,7 @@ function buildAtlasSvg(center, byId, edges, centerId) {
       rect.setAttribute("x", x - w / 2); rect.setAttribute("y", y - 19);
       rect.setAttribute("width", w); rect.setAttribute("height", 38);
       rect.setAttribute("rx", 19);
-      rect.setAttribute("fill", "#f3ead6"); rect.setAttribute("stroke", "#6d4c12");
-      rect.setAttribute("stroke-width", "2"); rect.setAttribute("stroke-dasharray", "6 3");
+      rect.setAttribute("class", "atlas-hub");
       var ht = document.createElementNS(NS, "text");
       ht.setAttribute("x", x); ht.setAttribute("y", y + 4); ht.setAttribute("text-anchor", "middle");
       ht.setAttribute("font-weight", "700");
@@ -1363,7 +1421,7 @@ function buildAtlasSvg(center, byId, edges, centerId) {
       g.setAttribute("aria-label", "Preview " + (node.name || nid));
       var c = document.createElementNS(NS, "circle");
       c.setAttribute("cx", x); c.setAttribute("cy", y); c.setAttribute("r", "26");
-      c.setAttribute("fill", "#efe6d0"); c.setAttribute("stroke", "#6d4c12"); c.setAttribute("stroke-width", "2");
+      c.setAttribute("class", "atlas-node-dot");
       var t = document.createElementNS(NS, "text");
       t.setAttribute("x", x); t.setAttribute("y", y + 44); t.setAttribute("text-anchor", "middle");
       t.textContent = label;
@@ -1376,7 +1434,7 @@ function buildAtlasSvg(center, byId, edges, centerId) {
   var cg = document.createElementNS(NS, "g");
   var cc = document.createElementNS(NS, "circle");
   cc.setAttribute("cx", cx); cc.setAttribute("cy", cy); cc.setAttribute("r", "34");
-  cc.setAttribute("fill", "#6d4c12");
+  cc.setAttribute("class", "atlas-center-dot");
   var ct = document.createElementNS(NS, "text");
   ct.setAttribute("x", cx); ct.setAttribute("y", cy + 52); ct.setAttribute("text-anchor", "middle");
   var cl = String(center.name || centerId); if (cl.length > 24) cl = cl.slice(0, 23) + "...";

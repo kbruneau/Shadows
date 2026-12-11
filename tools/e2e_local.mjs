@@ -95,6 +95,22 @@ r = await call('/api/entries/V18-SPR-004');
 check('entry Samigina loads with prev/next', r.status === 200 && JSON.stringify(r.body).includes('Samigina') && JSON.stringify(r.body).includes('prev'));
 r = await call('/api/entries/V16-WRK-001/graph');
 check('local graph returns nodes', r.status === 200 && JSON.stringify(r.body).length > 50);
+// Hub rule (mobile graph spec): a degree>=20 node is never auto-expanded.
+{
+  const hub = 'V1-FND-001';
+  const spokes = db.prepare("SELECT id FROM entries WHERE id != ? AND volume_number = 16 LIMIT 25").all(hub).map((x) => x.id);
+  const ins = db.prepare('INSERT OR IGNORE INTO edges (source_entry_id, target_entry_id, relationship_type) VALUES (?, ?, ?)');
+  for (const s of spokes) ins.run(s, hub, 'corresponds_to');
+  ins.run(hub, 'V18-SPR-004', 'corresponds_to'); // sits behind the hub
+  const others = db.prepare("SELECT id FROM entries WHERE volume_number = 17 LIMIT 3").all().map((x) => x.id);
+  for (const s of others) ins.run('V18-SPR-004', s, 'see_also'); // degree 4, ranks into the top-20 overflow list
+  const g = await call(`/api/entries/${spokes[0]}/graph?depth=2`);
+  const hubNode = (g.body.nodes || []).find((n) => n.id === hub);
+  check('hub node flagged with degree >= 20', !!hubNode && hubNode.hub === true && hubNode.degree >= 20, JSON.stringify(hubNode));
+  check('entry behind hub is NOT a graph node', !(g.body.nodes || []).some((n) => n.id === 'V18-SPR-004'));
+  check('entry behind hub appears in overflow list', (g.body.overflow || []).some((o) => o.id === 'V18-SPR-004'));
+  check('graph node cap is 50', (g.body.nodes || []).length <= 50);
+}
 r = await call('/api/today');
 check('today returns moon phase', r.status === 200 && JSON.stringify(r.body).includes('moon'));
 

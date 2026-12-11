@@ -708,11 +708,31 @@ async function entryGraph(env, url, id) {
   if (!center) return error(404, `Entry ${id} not found`);
 
   const depth = clampInt(url.searchParams.get('depth'), 1, 1, 2);
-  const MAX_NODES = 60;
+  // Mobile graph spec (research 2026-12-10): ego graph only, HARD CAP 50
+  // nodes, overflow collapses into a ranked "+N more" list. HUB RULE: a
+  // node with degree >= HUB_DEGREE (planets, elements, major deities land
+  // here naturally once edges exist) is never auto-expanded; it renders as
+  // a count chip that opens the filtered list instead.
+  const MAX_NODES = 50;
+  const HUB_DEGREE = 20;
+
+  const degreeOf = async (ids) => {
+    if (!ids.length) return new Map();
+    const ph = ids.map(() => '?').join(',');
+    const { results } = await env.DB.prepare(
+      `SELECT entry_id, COUNT(*) AS degree FROM (
+         SELECT source_entry_id AS entry_id FROM edges WHERE source_entry_id IN (${ph})
+         UNION ALL
+         SELECT target_entry_id AS entry_id FROM edges WHERE target_entry_id IN (${ph})
+       ) GROUP BY entry_id`,
+    ).bind(...ids, ...ids).all();
+    return new Map(results.map((r) => [r.entry_id, r.degree]));
+  };
 
   const nodes = new Map([[id, center]]);
   const edges = [];
   const seenEdge = new Set();
+  const overflowIds = new Set();
   let frontier = [id];
 
   for (let d = 0; d < depth && frontier.length; d++) {
@@ -730,6 +750,13 @@ async function entryGraph(env, url, id) {
       .bind(...frontier, ...frontier)
       .all();
 
+    // HUB RULE: hub nodes in the frontier (other than the center) are
+    // leaves: they stay in the graph as chips but are never expanded.
+    const frontierDegrees = await degreeOf(frontier);
+    const expandable = new Set(
+      frontier.filter((fid) => fid === id || (frontierDegrees.get(fid) || 0) < HUB_DEGREE),
+    );
+
     const nextFrontier = [];
     for (const r of results) {
       const key = `${r.source_entry_id}|${r.target_entry_id}|${r.relationship_type}`;
@@ -746,7 +773,13 @@ async function entryGraph(env, url, id) {
         [r.source_entry_id, r.source_name, r.source_summary, r.source_volume, r.source_status],
         [r.target_entry_id, r.target_name, r.target_summary, r.target_volume, r.target_status],
       ]) {
-        if (!nodes.has(nid) && nodes.size < MAX_NODES) {
+        if (nodes.has(nid)) continue;
+        const reachedFrom = r.source_entry_id === nid ? r.target_entry_id : r.source_entry_id;
+        if (!expandable.has(reachedFrom) && reachedFrom !== id) {
+          overflowIds.add(nid); // behind a hub: listed, not expanded into the graph
+          continue;
+        }
+        if (nodes.size < MAX_NODES) {
           nodes.set(nid, {
             id: nid,
             name,
@@ -755,20 +788,44 @@ async function entryGraph(env, url, id) {
             status,
           });
           nextFrontier.push(nid);
+        } else {
+          overflowIds.add(nid);
         }
       }
     }
     frontier = nextFrontier;
   }
 
+  // Degrees + hub flags for the final node set, and a degree-ranked
+  // overflow list (the "+N more" the client collapses into one row).
+  const degrees = await degreeOf([...nodes.keys()]);
+  const nodeList = [...nodes.values()].map((n) => ({
+    ...n,
+    degree: degrees.get(n.id) || 0,
+    hub: (degrees.get(n.id) || 0) >= HUB_DEGREE,
+  }));
+  let overflow = [];
+  if (overflowIds.size) {
+    const oDegrees = await degreeOf([...overflowIds]);
+    const { results } = await env.DB.prepare(
+      `SELECT id, name FROM entries WHERE id IN (${[...overflowIds].map(() => '?').join(',')})`,
+    ).bind(...overflowIds).all();
+    overflow = results
+      .map((r) => ({ id: r.id, name: r.name, degree: oDegrees.get(r.id) || 0 }))
+      .sort((a, b) => b.degree - a.degree)
+      .slice(0, 20);
+  }
+
   // Drop edges whose endpoints were cut by the node cap.
   const keptEdges = edges.filter((e) => nodes.has(e.source) && nodes.has(e.target));
   return json(
     {
-      center: id,
+      center: nodeList.find((n) => n.id === id) || id,
       depth,
-      truncated: nodes.size >= MAX_NODES,
-      nodes: [...nodes.values()],
+      truncated: overflowIds.size > 0,
+      overflow_count: overflowIds.size,
+      overflow,
+      nodes: nodeList,
       edges: keptEdges,
     },
     200,

@@ -217,6 +217,64 @@ function entryLinkBtn(item) {
   return b;
 }
 
+/* ---------- typed verb labels for connection groups ---------- */
+/* Each type reads differently depending on which way the link points:
+   outgoing from this entry ("out") or pointing back at it ("in"). */
+var EDGE_VERBS = {
+  corresponds_to: ["Corresponds to", "Corresponds to"],
+  governs: ["Governs", "Ruled by"],
+  used_in: ["Used in", "Uses"],
+  ingredient_of: ["Ingredient of", "Made with"],
+  pairs_with: ["Pairs with", "Pairs with"],
+  serves_intention: ["Serves intention", "Served by"],
+  timed_by: ["Timed by", "Times"],
+  part_of: ["Part of", "Has part"],
+  see_also: ["See also", "See also"]
+};
+function edgeVerb(type, dir) {
+  var v = EDGE_VERBS[type];
+  if (v) return dir === "in" ? v[1] : v[0];
+  return titleCase(type || "see_also");
+}
+
+/* ---------- session trail: where you have wandered ---------- */
+var TRAIL_KEY = "bos-trail";
+function trailRead() {
+  try {
+    var t = JSON.parse(sessionStorage.getItem(TRAIL_KEY) || "[]");
+    return Array.isArray(t) ? t.filter(function (x) { return x && x.id != null; }) : [];
+  } catch (e) { return []; }
+}
+function trailPush(id, name) {
+  try {
+    var t = trailRead();
+    if (t.length && String(t[t.length - 1].id) === String(id)) return;
+    t.push({ id: String(id), name: name || String(id) });
+    while (t.length > 10) t.shift();
+    sessionStorage.setItem(TRAIL_KEY, JSON.stringify(t));
+  } catch (e) { /* trail is a nicety; never break the page for it */ }
+}
+function trailStrip() {
+  var t = trailRead();
+  if (t.length < 2) return null;
+  var wrap = el("nav", "trail");
+  wrap.setAttribute("aria-label", "Your path through the book");
+  wrap.appendChild(el("span", "trail-label", "Your path"));
+  t.forEach(function (x) {
+    var a = el("a", "tag trail-chip", x.name);
+    a.href = "#/entry/" + escId(x.id);
+    wrap.appendChild(a);
+  });
+  var clear = el("button", "btn btn-small btn-quiet", "Clear");
+  clear.type = "button";
+  clear.addEventListener("click", function () {
+    try { sessionStorage.removeItem(TRAIL_KEY); } catch (e) {}
+    wrap.remove();
+  });
+  wrap.appendChild(clear);
+  return wrap;
+}
+
 /* ---------- preview card (non-destructive) ---------- */
 var previewReturnFocus = null;
 function closePreview() {
@@ -320,6 +378,40 @@ function viewHome() {
   });
   root.appendChild(doors);
 
+  /* Map of the book: aggregated lenses, always lists, never a node graph. */
+  var mapSec = el("section", "map-lenses");
+  mapSec.setAttribute("aria-label", "Map of the book");
+  mapSec.appendChild(el("h2", null, "Map of the book"));
+  mapSec.appendChild(el("p", "measure", "The book seen by its threads. Pick a thread and follow it as a list."));
+  var lensRow = el("p", "lens-row");
+  var lensIntention = el("a", "btn btn-small", "By intention"); lensIntention.href = "#/intentions";
+  var lensMaterial = el("a", "btn btn-small", "By material"); lensMaterial.href = "#/materials";
+  lensRow.appendChild(lensIntention);
+  lensRow.appendChild(lensMaterial);
+  mapSec.appendChild(lensRow);
+  root.appendChild(mapSec);
+  apiSoft("/api/facets").then(function (f) {
+    if (!f) return;
+    function chipRow(label, vals, param) {
+      var items = asArray(vals).slice(0, 6);
+      if (!items.length) return;
+      var row = el("p", "lens-row");
+      row.appendChild(el("span", "lens-label", label));
+      items.forEach(function (v) {
+        var name = typeof v === "string" ? v : (v.name || v.title || "");
+        if (!name) return;
+        var p = new URLSearchParams(); p.set(param, name);
+        var a = el("a", "tag", name + (v.count != null ? " (" + v.count + ")" : ""));
+        a.href = "#/search?" + p.toString();
+        row.appendChild(a);
+        row.appendChild(document.createTextNode(" "));
+      });
+      mapSec.appendChild(row);
+    }
+    chipRow("Planets", f.planets || f.planet, "planet");
+    chipRow("Elements", f.elements || f.element, "element");
+  });
+
   var contWrap = el("section"); contWrap.id = "continueRail"; contWrap.hidden = true;
   contWrap.appendChild(el("h2", null, "Continue reading"));
   var rail = el("div", "rail"); contWrap.appendChild(rail); root.appendChild(contWrap);
@@ -418,6 +510,11 @@ function renderEntry(root, e) {
   if (e.category) { bc.appendChild(document.createTextNode(e.category + " \u203A ")); }
   bc.appendChild(document.createTextNode(e.name));
   root.appendChild(bc);
+
+  /* Session trail: record this visit, then show the path so far. */
+  trailPush(e.id, e.name);
+  var pathStrip = trailStrip();
+  if (pathStrip) root.appendChild(pathStrip);
 
   /* Title block */
   var head = el("header", "entry-head");
@@ -530,24 +627,49 @@ function renderEntry(root, e) {
   var atlasLink = el("a", "btn btn-small", "Open the local map for this entry");
   atlasLink.href = "#/atlas/" + escId(e.id);
   connSec.appendChild(atlasLink);
-  var groups = {};
-  e.edges_out.forEach(function (x) { (groups[x.type] = groups[x.type] || []).push({ item: x, dir: "out" }); });
-  e.edges_in.forEach(function (x) { (groups[x.type] = groups[x.type] || []).push({ item: x, dir: "in" }); });
-  var types = Object.keys(groups);
-  if (!types.length) connSec.appendChild(el("p", "empty-note", "No connections recorded for this entry yet."));
-  types.sort().forEach(function (type) {
+  var connGroups = {};
+  function connGroupFor(type, dir) {
+    var k = type + "|" + dir;
+    if (!connGroups[k]) connGroups[k] = { type: type, dir: dir, items: [] };
+    return connGroups[k];
+  }
+  e.edges_out.forEach(function (x) { connGroupFor(x.type, "out").items.push(x); });
+  e.edges_in.forEach(function (x) { connGroupFor(x.type, "in").items.push(x); });
+  var connList = Object.keys(connGroups).map(function (k) { return connGroups[k]; });
+  if (!connList.length) connSec.appendChild(el("p", "empty-note", "No connections recorded for this entry yet."));
+  connList.sort(function (a, b) {
+    if (a.type !== b.type) return a.type < b.type ? -1 : 1;
+    if (a.dir === b.dir) return 0;
+    return a.dir === "out" ? -1 : 1;
+  });
+  connList.forEach(function (grp) {
     var g = el("div", "conn-group");
-    g.appendChild(el("h3", null, titleCase(type)));
+    var heading = edgeVerb(grp.type, grp.dir) + (grp.dir === "in" ? " (links here)" : "");
+    g.appendChild(el("h3", null, heading));
     var ul = el("ul");
-    groups[type].forEach(function (gx) {
+    grp.items.forEach(function (item, idx) {
       var li = el("li");
-      li.appendChild(entryLinkBtn(gx.item));
-      if (gx.dir === "in") li.appendChild(el("span", "claim-note", " (links here)"));
-      if (gx.item.qualifier) li.appendChild(el("span", "claim-note", " " + gx.item.qualifier));
-      if (gx.item.context) li.appendChild(el("p", "conn-context", gx.item.context));
+      if (idx >= 6) li.hidden = true;
+      li.appendChild(entryLinkBtn(item));
+      if (item.qualifier) li.appendChild(el("span", "claim-note", " " + item.qualifier));
+      if (item.context) li.appendChild(el("p", "conn-context", item.context));
       ul.appendChild(li);
     });
-    g.appendChild(ul); connSec.appendChild(g);
+    g.appendChild(ul);
+    if (grp.items.length > 6) {
+      var moreBtn = el("button", "btn btn-small", "Show all " + grp.items.length);
+      moreBtn.type = "button";
+      moreBtn.setAttribute("aria-expanded", "false");
+      var expanded = false;
+      moreBtn.addEventListener("click", function () {
+        expanded = !expanded;
+        ul.querySelectorAll("li").forEach(function (li, i) { li.hidden = !expanded && i >= 6; });
+        moreBtn.textContent = expanded ? "Show fewer" : "Show all " + grp.items.length;
+        moreBtn.setAttribute("aria-expanded", String(expanded));
+      });
+      g.appendChild(moreBtn);
+    }
+    connSec.appendChild(g);
   });
   root.appendChild(connSec);
 
@@ -947,6 +1069,8 @@ function viewAtlas(id, params) {
   var bc = el("nav", "breadcrumb"); var back = el("a", null, "Back to the entry"); back.href = "#/entry/" + escId(id); bc.appendChild(back); root.appendChild(bc);
   root.appendChild(el("h1", null, "Local map"));
   root.appendChild(el("p", "measure", "Only this entry and its direct neighbors. The whole book is never drawn at once, because at this size that picture stops being readable."));
+  var atlasTrail = trailStrip();
+  if (atlasTrail) root.appendChild(atlasTrail);
   var depth = params.get("depth") === "2" ? 2 : 1;
   var typeFilter = params.get("type") || "";
   var toggle = el("div", "toggle-row");
@@ -963,10 +1087,21 @@ function viewAtlas(id, params) {
   setView(root, "Local map");
   api("/api/entries/" + escId(id) + "/graph?depth=" + depth).then(function (data) {
     status.remove();
+    var nodes = asArray(data && data.nodes, ["nodes", "neighbors"]);
+    var edges = asArray(data && data.edges, ["edges"]).map(function (ed) {
+      /* The graph API names endpoints source/target; the rest of the
+         client uses source_entry_id/target_entry_id. Normalize once. */
+      return Object.assign({}, ed, {
+        source_entry_id: ed.source_entry_id || ed.source_id || ed.source || "",
+        target_entry_id: ed.target_entry_id || ed.target_id || ed.target || ""
+      });
+    });
     var centerRaw = (data && (data.center || data.entry)) || { id: id, name: id };
     var center = normEntry(centerRaw) || centerRaw;
-    var nodes = asArray(data && data.nodes, ["nodes", "neighbors"]);
-    var edges = asArray(data && data.edges, ["edges"]);
+    if (typeof center !== "object" || !center.name) {
+      var found = nodes.filter(function (n) { return String(n.id || n.entry_id) === String(id); })[0];
+      if (found) center = normEntry(found) || found;
+    }
     if (!nodes.length && data && (data.neighbors || data.groups)) {
       var grouped = data.neighbors || data.groups;
       Object.keys(grouped).forEach(function (t) { asArray(grouped[t]).forEach(function (n) { nodes.push(n); edges.push({ source_entry_id: id, target_entry_id: n.id || n.entry_id, relationship_type: t, context: n.context || "" }); }); });
@@ -988,23 +1123,72 @@ function viewAtlas(id, params) {
     root.insertBefore(filterRow, wrap);
     var shownEdges = edges.filter(function (ed) { return !typeFilter || (ed.relationship_type || ed.type) === typeFilter; });
     wrap.appendChild(buildAtlasSvg(center, byId, shownEdges, id));
+    var anyHub = Object.keys(byId).some(function (k) { return byId[k] && byId[k].hub; });
+    if (anyHub) wrap.appendChild(el("p", "claim-note", "Hubs are drawn as chips. A hub has many connections, so it opens as a list on its entry page instead of spreading across the map."));
     var listWrap = el("div");
     var groups = {};
     shownEdges.forEach(function (ed) {
       var t = ed.relationship_type || ed.type || "see_also";
-      var targetId = String(ed.target_entry_id || ed.target_id || "") === String(id) ? (ed.source_entry_id || ed.source_id) : (ed.target_entry_id || ed.target_id || ed.source_entry_id);
-      (groups[t] = groups[t] || []).push({ node: byId[targetId] || { id: targetId, name: targetId }, context: ed.context || "" });
+      var pointsHere = String(ed.target_entry_id || ed.target_id || "") === String(id);
+      var targetId = pointsHere ? (ed.source_entry_id || ed.source_id) : (ed.target_entry_id || ed.target_id || ed.source_entry_id);
+      var dir = pointsHere ? "in" : "out";
+      var key = t + "|" + dir;
+      if (!groups[key]) groups[key] = { type: t, dir: dir, items: [] };
+      groups[key].items.push({ node: byId[targetId] || { id: targetId, name: targetId }, context: ed.context || "" });
     });
-    Object.keys(groups).sort().forEach(function (t) {
-      var g = el("div", "conn-group"); g.appendChild(el("h3", null, titleCase(t)));
+    var atlasGroups = Object.keys(groups).map(function (k) { return groups[k]; });
+    atlasGroups.sort(function (a, b) {
+      if (a.type !== b.type) return a.type < b.type ? -1 : 1;
+      if (a.dir === b.dir) return 0;
+      return a.dir === "out" ? -1 : 1;
+    });
+    atlasGroups.forEach(function (grp) {
+      var g = el("div", "conn-group");
+      var heading = edgeVerb(grp.type, grp.dir) + (grp.dir === "in" ? " (links here)" : "");
+      g.appendChild(el("h3", null, heading));
       var ul = el("ul");
-      groups[t].forEach(function (gx) {
-        var li = el("li"); li.appendChild(entryLinkBtn({ id: gx.node.id, name: gx.node.name || gx.node.id }));
+      grp.items.forEach(function (gx) {
+        var li = el("li");
+        if (gx.node.hub) {
+          var chip = el("a", "hub-chip", (gx.node.name || gx.node.id) + " \u00B7 " + (gx.node.degree != null ? gx.node.degree + " connections" : "many connections"));
+          chip.href = "#/entry/" + escId(gx.node.id);
+          li.appendChild(chip);
+          li.appendChild(el("span", "claim-note", " Hub: opens as a list on its entry page"));
+        } else {
+          li.appendChild(entryLinkBtn({ id: gx.node.id, name: gx.node.name || gx.node.id }));
+        }
         if (gx.context) li.appendChild(el("p", "conn-context", gx.context));
         ul.appendChild(li);
       });
       g.appendChild(ul); listWrap.appendChild(g);
     });
+    /* Overflow: neighbors past the map cap, ranked by the API. */
+    var overflow = asArray(data && data.overflow, ["overflow"]);
+    var overflowCount = data && data.overflow_count != null ? data.overflow_count : overflow.length;
+    if (overflowCount > 0) {
+      var oGroup = el("div", "conn-group");
+      oGroup.appendChild(el("h3", null, "More connections"));
+      oGroup.appendChild(el("p", "claim-note", "This map shows the closest 50 connections. The rest are listed here, most connected first."));
+      var oBtn = el("button", "btn btn-small", "+" + overflowCount + " more");
+      oBtn.type = "button";
+      oBtn.setAttribute("aria-expanded", "false");
+      var oList = el("ul"); oList.hidden = true;
+      overflow.forEach(function (o) {
+        var li = el("li");
+        li.appendChild(entryLinkBtn({ id: o.id, name: o.name || o.id }));
+        if (o.degree != null) li.appendChild(el("span", "claim-note", " " + o.degree + " connections"));
+        oList.appendChild(li);
+      });
+      oBtn.addEventListener("click", function () {
+        var open = oList.hidden;
+        oList.hidden = !open;
+        oBtn.textContent = open ? "Show fewer" : "+" + overflowCount + " more";
+        oBtn.setAttribute("aria-expanded", String(open));
+      });
+      oGroup.appendChild(oBtn);
+      oGroup.appendChild(oList);
+      listWrap.appendChild(oGroup);
+    }
     wrap.appendChild(listWrap);
   }).catch(function (err) { status.replaceWith(errorBox("The local map could not be drawn", err, "#/atlas/" + escId(id))); });
 }
@@ -1040,17 +1224,38 @@ function buildAtlasSvg(center, byId, edges, centerId) {
     var node = byId[nid] || { name: nid };
     var g = document.createElementNS(NS, "g");
     g.setAttribute("class", "node"); g.setAttribute("tabindex", "0"); g.setAttribute("role", "button");
-    g.setAttribute("aria-label", "Preview " + (node.name || nid));
-    var c = document.createElementNS(NS, "circle");
-    c.setAttribute("cx", x); c.setAttribute("cy", y); c.setAttribute("r", "26");
-    c.setAttribute("fill", "#efe6d0"); c.setAttribute("stroke", "#6d4c12"); c.setAttribute("stroke-width", "2");
-    var t = document.createElementNS(NS, "text");
-    t.setAttribute("x", x); t.setAttribute("y", y + 44); t.setAttribute("text-anchor", "middle");
     var label = String(node.name || nid); if (label.length > 22) label = label.slice(0, 21) + "...";
-    t.textContent = label;
-    g.appendChild(c); g.appendChild(t);
-    g.addEventListener("click", function () { openPreview(nid, null); });
-    g.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openPreview(nid, null); } });
+    if (node.hub) {
+      /* Hubs render as chips, not dots: tapping one opens the entry,
+         where its many connections are a readable list. */
+      g.setAttribute("aria-label", "Open " + (node.name || nid) + ", a hub with " + (node.degree != null ? node.degree : "many") + " connections, as a list");
+      var w = Math.max(70, Math.min(160, label.length * 7.5 + 26));
+      var rect = document.createElementNS(NS, "rect");
+      rect.setAttribute("x", x - w / 2); rect.setAttribute("y", y - 19);
+      rect.setAttribute("width", w); rect.setAttribute("height", 38);
+      rect.setAttribute("rx", 19);
+      rect.setAttribute("fill", "#f3ead6"); rect.setAttribute("stroke", "#6d4c12");
+      rect.setAttribute("stroke-width", "2"); rect.setAttribute("stroke-dasharray", "6 3");
+      var ht = document.createElementNS(NS, "text");
+      ht.setAttribute("x", x); ht.setAttribute("y", y + 4); ht.setAttribute("text-anchor", "middle");
+      ht.setAttribute("font-weight", "700");
+      ht.textContent = label;
+      g.appendChild(rect); g.appendChild(ht);
+      var goHub = function () { location.hash = "#/entry/" + escId(nid); };
+      g.addEventListener("click", goHub);
+      g.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); goHub(); } });
+    } else {
+      g.setAttribute("aria-label", "Preview " + (node.name || nid));
+      var c = document.createElementNS(NS, "circle");
+      c.setAttribute("cx", x); c.setAttribute("cy", y); c.setAttribute("r", "26");
+      c.setAttribute("fill", "#efe6d0"); c.setAttribute("stroke", "#6d4c12"); c.setAttribute("stroke-width", "2");
+      var t = document.createElementNS(NS, "text");
+      t.setAttribute("x", x); t.setAttribute("y", y + 44); t.setAttribute("text-anchor", "middle");
+      t.textContent = label;
+      g.appendChild(c); g.appendChild(t);
+      g.addEventListener("click", function () { openPreview(nid, null); });
+      g.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openPreview(nid, null); } });
+    }
     svg.appendChild(g);
   });
   var cg = document.createElementNS(NS, "g");

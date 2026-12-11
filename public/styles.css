@@ -256,6 +256,38 @@ html[data-theme="dark"] .toast{ background:#f0ead8; color:#1d1a13; }
 .error-box{ background:var(--danger-bg); border:1.5px solid var(--danger); border-radius:var(--radius); padding:1rem; max-width:68ch; }
 .error-box h2{ margin-top:0; }
 
+/* Session trail */
+.trail{ display:flex; flex-wrap:wrap; gap:.45rem; align-items:center; margin:.2rem 0 1rem; font-family:var(--font-ui); }
+.trail-label{ font-size:.8rem; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); font-weight:700; }
+.trail-chip{ display:inline-flex; align-items:center; min-height:44px; padding:.3rem .7rem; }
+.trail .btn-quiet{ min-height:44px; }
+
+/* Hub chips: in connection lists and (as dashed rounded rects) in the map */
+.hub-chip{ display:inline-flex; align-items:center; min-height:44px; padding:.35rem .85rem; border:1.5px dashed var(--accent); border-radius:999px; background:var(--surface-2); color:var(--ink); text-decoration:none; font-weight:700; font-family:var(--font-ui); font-size:.95rem; }
+.hub-chip:hover{ border-color:var(--accent-strong); }
+
+/* Collapsed connection groups */
+.conn-group li[hidden]{ display:none; }
+.conn-group > .btn{ margin-top:.55rem; }
+
+/* Home map lenses */
+.map-lenses{ margin:1.6rem 0 .4rem; }
+.lens-row{ display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin:.55rem 0; }
+.lens-row .tag{ display:inline-flex; align-items:center; min-height:44px; padding:.3rem .7rem; }
+.lens-label{ font-family:var(--font-ui); font-size:.82rem; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); font-weight:700; margin-right:.15rem; }
+
+/* Preview as a bottom sheet on small screens */
+@keyframes sheet-up{ from{ transform:translateY(28px); opacity:.35; } to{ transform:translateY(0); opacity:1; } }
+@media (max-width:699px){
+  .preview-card{
+    left:0; right:0; bottom:0; transform:none;
+    width:auto; max-height:82vh;
+    border-radius:18px 18px 0 0; border-bottom:0;
+    padding:1rem 1rem calc(1.1rem + env(safe-area-inset-bottom));
+    animation:sheet-up .22s ease-out;
+  }
+}
+
 @media (prefers-reduced-motion: reduce){
   *, *::before, *::after{ animation:none!important; transition:none!important; scroll-behavior:auto!important; }
 }

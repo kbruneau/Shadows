@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-font="serif" data-fontsize="medium">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The Ultimate Book of Shadows</title>
+<meta name="description" content="A working book of shadows: browse, search, and follow the connections between workings, materials, spirits, and timing.">
+<meta name="theme-color" content="#f7f1e3">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icons/icon-192.png">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header" role="banner">
+  <div class="header-inner">
+    <a class="brand" href="#/" aria-label="The Ultimate Book of Shadows, home">
+      <img class="brand-mark" src="/icons/icon.svg" alt="" width="36" height="36">
+      <span class="brand-text">Book of Shadows</span>
+    </a>
+    <p class="offline-badge" id="offlineBadge" hidden aria-live="polite">Offline. Showing saved pages.</p>
+    <nav class="top-nav" aria-label="Main">
+      <a href="#/search">Search</a>
+      <a href="#/intentions">Intentions</a>
+      <a href="#/favorites">Favorites</a>
+      <a href="#/journal">Journal</a>
+      <button type="button" class="nav-btn" id="readerBtn" aria-haspopup="dialog" aria-controls="readerPanel">Reader settings</button>
+    </nav>
+  </div>
+  <div class="header-search">
+    <form id="globalSearchForm" role="search" action="#/search" method="get">
+      <label class="visually-hidden" for="globalSearchInput">Search the book</label>
+      <input id="globalSearchInput" name="q" type="search" autocomplete="off" spellcheck="false"
+             placeholder="Search names, intentions, materials..." aria-autocomplete="list" aria-expanded="false" aria-controls="globalSuggest">
+      <button type="submit" class="btn btn-primary">Search</button>
+      <div id="globalSuggest" class="suggest" role="listbox" aria-label="Search suggestions" hidden></div>
+    </form>
+  </div>
+</header>
+
+<div id="readerPanel" class="reader-panel" role="dialog" aria-modal="false" aria-labelledby="readerPanelTitle" hidden>
+  <h2 id="readerPanelTitle">Reader settings</h2>
+  <fieldset>
+    <legend>Theme</legend>
+    <label><input type="radio" name="theme" value="light"> Light</label>
+    <label><input type="radio" name="theme" value="dark"> Dark</label>
+    <label><input type="radio" name="theme" value="cream"> Cream, easy reading</label>
+  </fieldset>
+  <fieldset>
+    <legend>Reading font</legend>
+    <label><input type="radio" name="font" value="serif"> Serif</label>
+    <label><input type="radio" name="font" value="sans"> Sans</label>
+  </fieldset>
+  <fieldset>
+    <legend>Text size</legend>
+    <label><input type="radio" name="fontsize" value="small"> Smaller</label>
+    <label><input type="radio" name="fontsize" value="medium"> Medium</label>
+    <label><input type="radio" name="fontsize" value="large"> Larger</label>
+  </fieldset>
+  <button type="button" class="btn" id="readerClose">Done</button>
+</div>
+
+<main id="main" class="main" tabindex="-1">
+  <div id="app" aria-live="off">
+    <p class="loading">Opening the book...</p>
+  </div>
+</main>
+
+<footer class="site-footer" role="contentinfo">
+  <nav aria-label="Your book">
+    <a href="#/">Home</a>
+    <a href="#/collections">Collections</a>
+    <a href="#/journal">Journal</a>
+    <a href="#/favorites">Favorites</a>
+  </nav>
+  <p class="footer-note">Your notes, favorites, and journal are yours alone. They are kept apart from the sourced entries.</p>
+  <button type="button" class="btn btn-quiet" id="exportBtn">Download my personal layer (JSON)</button>
+</footer>
+
+<div id="previewCard" class="preview-card" role="dialog" aria-modal="false" aria-labelledby="previewTitle" hidden>
+  <button type="button" class="preview-close" id="previewClose" aria-label="Close preview">Close</button>
+  <div id="previewBody"></div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="/app.js" defer></script>
+</body>
+</html>

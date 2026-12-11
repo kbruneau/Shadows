@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="t">
+<title id="t">Book of Shadows: a gold open book and crescent moon on deep green black</title>
+<rect width="512" height="512" rx="96" fill="#0e241c"/>
+<path d="M400 60a118 118 0 1 0 52 142A94 94 0 0 1 400 60z" fill="#d9a441"/>
+<g fill="none" stroke="#d9a441" stroke-width="14" stroke-linejoin="round" stroke-linecap="round">
+<path d="M256 150c-34-26-84-38-140-32v244c56-6 106 6 140 32 34-26 84-38 140-32V118c-56-6-106 6-140 32z" fill="#f3e5bd"/>
+<path d="M256 150v244"/>
+<path d="M146 168c30-4 58 2 82 16M146 224c30-4 58 2 82 16M146 280c30-4 58 2 82 16" stroke="#0e241c" stroke-width="10"/>
+<path d="M366 168c-30-4-58 2-82 16M366 224c-30-4-58 2-82 16M366 280c-30-4-58 2-82 16" stroke="#0e241c" stroke-width="10"/>
+</g>
+</svg>

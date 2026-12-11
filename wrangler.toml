@@ -1,0 +1,46 @@
+# Book of Shadows — Cloudflare Worker configuration
+# One Worker serves the static front end (./public via Workers Assets) and
+# the JSON API in src/worker.js.
+#
+# Local development:
+#   npm install            # once, installs wrangler as a devDependency
+#   npm run dev            # wrangler dev with ALLOW_LOCAL_USER=true (see [env.dev])
+# In local dev the personal layer accepts the X-Local-User header (or the
+# default local user 'kyle'). Production NEVER sets ALLOW_LOCAL_USER=true:
+# there, identity comes only from Cloudflare Access
+# (Cf-Access-Authenticated-User-Email).
+
+name = "book-of-shadows"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "book-of-shadows"
+database_id = "5a56cf0f-a863-462c-ada6-515e487d66bf"
+migrations_dir = "migrations"
+
+# NOTE: the R2 bucket "book-of-shadows-images" does not exist yet.
+# Create it before deploying image support:
+#   npx wrangler r2 bucket create book-of-shadows-images
+# Until then /api/img/* returns a clean 404 JSON.
+[[r2_buckets]]
+binding = "IMAGES"
+bucket_name = "book-of-shadows-images"
+
+[vars]
+# Production: local-user auth is OFF. Do not set this to "true" here.
+ALLOW_LOCAL_USER = "false"
+
+# Local development environment: npm run dev runs with this env.
+#   npx wrangler dev --env dev
+# (the `dev` npm script already passes --env dev)
+[env.dev]
+name = "book-of-shadows-dev"
+
+[env.dev.vars]
+ALLOW_LOCAL_USER = "true"

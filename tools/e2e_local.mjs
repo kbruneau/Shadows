@@ -1,0 +1,146 @@
+// Local end-to-end test for the Book of Shadows worker.
+// Runs src/worker.js in Node against a local SQLite copy of the catalog
+// (build one first:  python3 tools/import.py --local /tmp/bos-test.sqlite)
+// with a minimal D1 adapter over node:sqlite and an ASSETS adapter over
+// public/. Usage: node tools/e2e_local.mjs [db-path]
+import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const dbPath = process.argv[2] || '/tmp/bos-test.sqlite';
+const db = new DatabaseSync(dbPath);
+
+function prepare(sql) {
+  let params = [];
+  const stmt = {
+    bind(...p) { params = p; return stmt; },
+    async all() {
+      const rows = db.prepare(sql).all(...params);
+      return { results: rows, success: true, meta: {} };
+    },
+    async first() {
+      const row = db.prepare(sql).get(...params);
+      return row === undefined ? null : row;
+    },
+    async run() {
+      const r = db.prepare(sql).run(...params);
+      return { success: true, meta: { last_row_id: Number(r.lastInsertRowid), changes: r.changes } };
+    },
+    _sql: sql, _params: () => params,
+  };
+  return stmt;
+}
+const DB = {
+  prepare,
+  async batch(stmts) {
+    const out = [];
+    for (const s of stmts) out.push(await s.run());
+    return out;
+  },
+};
+
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const ASSETS = {
+  async fetch(request) {
+    const url = new URL(request.url);
+    let p = path.join(root, 'public', url.pathname === '/' ? 'index.html' : url.pathname);
+    if (!existsSync(p)) return new Response('not found', { status: 404 });
+    const body = await readFile(p);
+    return new Response(body, { status: 200, headers: { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream' } });
+  },
+};
+
+const worker = (await import(path.join(root, 'src/worker.js'))).default;
+const env = { DB, ASSETS, IMAGES: { async get() { return null; } }, ALLOW_LOCAL_USER: 'true' };
+const envLocked = { ...env, ALLOW_LOCAL_USER: 'false' };
+
+let pass = 0, fail = 0;
+function check(name, cond, extra = '') {
+  if (cond) { pass++; console.log(`PASS ${name}`); }
+  else { fail++; console.log(`FAIL ${name} ${extra}`); }
+}
+async function call(urlPath, opts = {}, e = env) {
+  const req = new Request('http://local' + urlPath, {
+    method: opts.method || 'GET',
+    headers: { 'Content-Type': 'application/json', ...(opts.user ? { 'X-Local-User': opts.user } : {}), ...(opts.headers || {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const res = await worker.fetch(req, e, {});
+  const text = await res.text();
+  let body; try { body = JSON.parse(text); } catch { body = text; }
+  return { status: res.status, body };
+}
+
+// --- static + catalog ---
+let r = await call('/');
+check('GET / serves HTML', r.status === 200 && String(r.body).includes('Book of Shadows'));
+r = await call('/api/volumes');
+const total = (r.body.volumes || []).reduce((a, v) => a + (v.total ?? v.count ?? v.entry_count ?? 0), 0);
+check('GET /api/volumes = 18 volumes, 3664 entries', (r.body.volumes || []).length === 18 && total === 3664, `total=${total}`);
+r = await call('/api/volumes/2/entries?limit=3');
+check('volume 2 entries paginate', (r.body.entries || []).length === 3);
+r = await call('/api/search?q=protection');
+check('search protection finds results', (r.body.total ?? (r.body.results || []).length) > 0);
+r = await call('/api/search?q=Gamigin');
+const names = JSON.stringify(r.body);
+check('search alias Gamigin finds Samigina', names.includes('Samigina'));
+r = await call('/api/search?q=zzzznope');
+check('zero-result search returns suggestions, not a dead end', r.status === 200 && ('suggestions' in r.body || 'did_you_mean' in r.body), JSON.stringify(r.body).slice(0, 200));
+r = await call('/api/autocomplete?q=samig');
+check('autocomplete finds Samigina', JSON.stringify(r.body).includes('Samigina'));
+r = await call('/api/entries/V18-SPR-004');
+check('entry Samigina loads with prev/next', r.status === 200 && JSON.stringify(r.body).includes('Samigina') && JSON.stringify(r.body).includes('prev'));
+r = await call('/api/entries/V16-WRK-001/graph');
+check('local graph returns nodes', r.status === 200 && JSON.stringify(r.body).length > 50);
+r = await call('/api/today');
+check('today returns moon phase', r.status === 200 && JSON.stringify(r.body).includes('moon'));
+
+// --- personal layer + multi-user partitioning ---
+const A = 'kyle@example.com', B = 'other@example.com';
+r = await call('/api/me/notes', { method: 'POST', user: A, body: { entry_id: 'V18-SPR-004', body: 'Kyle note on Samigina' } });
+check('user A creates note', r.status === 201, JSON.stringify(r.body).slice(0, 160));
+const noteId = r.body.note?.id;
+r = await call('/api/entries/V18-SPR-004', { user: A });
+check('entry shows A their note', JSON.stringify(r.body).includes('Kyle note on Samigina'));
+r = await call('/api/entries/V18-SPR-004', { user: B });
+check('entry does NOT show A note to B', !JSON.stringify(r.body).includes('Kyle note on Samigina'));
+r = await call('/api/me/notes', { user: B });
+check('B note list is empty', (r.body.notes || []).length === 0);
+r = await call(`/api/me/notes/${noteId}`, { method: 'PUT', user: B, body: { body: 'hijack attempt' } });
+check('B cannot edit A note (404)', r.status === 404);
+r = await call(`/api/me/notes/${noteId}`, { method: 'DELETE', user: B });
+check('B cannot delete A note (404)', r.status === 404);
+r = await call('/api/me/favorites', { method: 'POST', user: A, body: { entry_id: 'V16-WRK-001' } });
+check('A adds favorite', r.status === 200 || r.status === 201);
+r = await call('/api/me/favorites/V16-WRK-001', { method: 'DELETE', user: A });
+check('A removes favorite via /:id path', r.status === 200 && r.body.favorite === false, JSON.stringify(r.body).slice(0, 120));
+r = await call('/api/me/collections', { method: 'POST', user: A, body: { name: 'Test shelf' } });
+const colId = r.body.collection?.id;
+check('A creates collection', !!colId, JSON.stringify(r.body).slice(0, 160));
+await call(`/api/me/collections/${colId}/items`, { method: 'POST', user: A, body: { entry_id: 'V16-WRK-001' } });
+await call(`/api/me/collections/${colId}/items`, { method: 'POST', user: A, body: { entry_id: 'V16-WRK-002' } });
+r = await call(`/api/me/collections/${colId}/items/reorder`, { method: 'POST', user: A, body: { order: ['V16-WRK-002', 'V16-WRK-001'], entry_ids: ['V16-WRK-002', 'V16-WRK-001'] } });
+check('collection reorder via POST works', r.status === 200 && r.body.collection?.items?.[0]?.entry?.id === 'V16-WRK-002', JSON.stringify(r.body).slice(0, 200));
+r = await call(`/api/me/collections/${colId}/export`, { user: A });
+check('per-collection export works for owner', r.status === 200 && JSON.stringify(r.body).includes('Test shelf'));
+r = await call(`/api/me/collections/${colId}/export`, { user: B });
+check('per-collection export denied for B (404)', r.status === 404);
+r = await call('/api/me/journal', { method: 'POST', user: A, body: { entry_date: '2026-12-10', title: 'Protection working', narrative: 'Did the thing', entry_ids: ['V16-WRK-001'] } });
+const jId = r.body.journal_entry?.id || r.body.journal?.id || r.body.entry?.id || r.body.id;
+check('A creates journal entry', r.status === 200 || r.status === 201, JSON.stringify(r.body).slice(0, 200));
+if (jId) {
+  r = await call(`/api/me/journal/${jId}`, { method: 'PUT', user: A, body: { results: 'Felt calmer the next day' } });
+  check('deferred Results filled in later via PUT', r.status === 200, JSON.stringify(r.body).slice(0, 160));
+}
+r = await call('/api/me/export', { user: A });
+check('A export contains A note', JSON.stringify(r.body).includes('Kyle note on Samigina'));
+r = await call('/api/me/export', { user: B });
+check('B export contains none of A data', !JSON.stringify(r.body).includes('Kyle note on Samigina'));
+r = await call('/api/me/notes', {}, envLocked);
+check('no identity + local user off = 401', r.status === 401);
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

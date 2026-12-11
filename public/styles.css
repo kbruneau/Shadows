@@ -82,6 +82,13 @@ button, input, select, textarea{ font:inherit; color:inherit; }
 .suggest button:hover, .suggest button[aria-selected="true"]{ background:var(--surface-2); }
 .suggest .s-meta{ color:var(--muted); font-size:.85rem; font-family:var(--font-ui); }
 
+/* Header nav: one scrollable row on narrow screens instead of wrapping */
+@media (max-width:699px){
+  .top-nav{ flex-wrap:nowrap; overflow-x:auto; max-width:100%; scrollbar-width:none; -webkit-overflow-scrolling:touch; }
+  .top-nav::-webkit-scrollbar{ display:none; }
+  .top-nav a, .top-nav .nav-btn{ white-space:nowrap; flex:0 0 auto; }
+}
+
 /* Reader panel */
 .reader-panel{ max-width:72rem; margin:.5rem auto; background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); padding:1rem; box-shadow:var(--shadow); }
 .reader-panel fieldset{ border:1px solid var(--line-soft); border-radius:8px; margin:0 0 .7rem; }
@@ -129,6 +136,8 @@ html[data-theme="dark"] .btn[aria-pressed="true"]{ color:#1c1607; }
 .card h3 a{ text-decoration:none; }
 .card h3 a:hover{ text-decoration:underline; }
 .card .summary{ color:var(--ink-soft); margin:.2rem 0; }
+.card-clamp .summary{ display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.card-list-compact .card{ padding:.6rem 1rem; }
 .meta-row{ display:flex; flex-wrap:wrap; gap:.4rem .8rem; font-family:var(--font-ui); font-size:.85rem; color:var(--muted); }
 .tag{ display:inline-block; border:1px solid var(--line); border-radius:999px; padding:.12rem .55rem; font-family:var(--font-ui); font-size:.82rem; background:var(--bg-soft); color:var(--ink-soft); text-decoration:none; }
 a.tag:hover{ border-color:var(--accent); }
@@ -155,6 +164,12 @@ html[data-theme="cream"] .entry-head .latin{ font-style:normal; }
 .thumbs{ display:flex; flex-wrap:wrap; gap:.8rem; }
 .thumb{ max-width:12rem; margin:0; }
 .thumb img{ width:100%; height:auto; border-radius:8px; border:1px solid var(--line); display:block; }
+
+/* Build state card: gentle, from the caution family, never alarming */
+.status-card{ background:var(--caution-bg); color:var(--ink); border:1px solid var(--line); border-radius:var(--radius); padding:.85rem 1rem; margin:.9rem 0; max-width:68ch; }
+.status-card h2{ margin:0 0 .35rem; font-size:1.05rem; font-family:var(--font-ui); }
+.status-card p{ margin:.2rem 0; }
+.entry-context{ color:var(--muted); font-family:var(--font-ui); font-size:.92rem; margin:.1rem 0 .4rem; }
 
 .safety-strip{ border-radius:var(--radius); padding:.85rem 1rem; margin:.9rem 0; border:1.5px solid; max-width:68ch; }
 .safety-strip h2{ margin:0 0 .35rem; font-size:1.05rem; font-family:var(--font-ui); }
@@ -204,6 +219,7 @@ table.corr th{ font-family:var(--font-ui); font-size:.92rem; background:var(--su
 .my-layer{ background:var(--personal-bg); color:var(--personal-ink); border:1.5px solid var(--personal-line); border-radius:var(--radius); padding:1rem; margin:2rem 0; max-width:68ch; }
 .my-layer h2{ margin-top:.2rem; }
 .my-layer .my-kicker{ font-family:var(--font-ui); font-size:.8rem; text-transform:uppercase; letter-spacing:.07em; font-weight:700; }
+.my-layer .my-note{ margin:.1rem 0 .3rem; }
 .my-layer textarea, .my-layer input, .my-layer select{ background:var(--surface); }
 .note-item{ background:var(--surface); border:1px solid var(--personal-line); border-radius:8px; padding:.6rem .8rem; margin:.5rem 0; color:var(--ink); }
 .note-item time{ color:var(--muted); font-family:var(--font-ui); font-size:.82rem; }
@@ -225,6 +241,9 @@ textarea{ min-height:7rem; line-height:1.5; }
 .chip{ display:inline-flex; align-items:center; gap:.4rem; background:var(--surface-2); border:1px solid var(--line); border-radius:999px; padding:.3rem .4rem .3rem .75rem; font-family:var(--font-ui); font-size:.9rem; min-height:44px; }
 .chip button{ border:0; background:var(--surface); border-radius:999px; min-width:36px; min-height:36px; cursor:pointer; font-weight:700; }
 .filter-panel{ display:grid; gap:.7rem; grid-template-columns:1fr; margin:.8rem 0; }
+.filter-panel[hidden]{ display:none; }
+label.field[hidden]{ display:none; }
+.filters-toggle{ justify-self:start; margin-top:.2rem; }
 @media (min-width:720px){ .filter-panel{ grid-template-columns:repeat(3,1fr); } }
 .sort-row{ display:flex; flex-wrap:wrap; gap:.6rem; align-items:end; margin:.6rem 0 1rem; }
 .sort-row label{ flex:0 1 16rem; }

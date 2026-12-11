@@ -184,14 +184,14 @@ function errorBox(title, err, retryHash) {
 function entryCard(raw, opts) {
   opts = opts || {};
   var e = normEntry(raw);
-  var card = el("article", "card");
+  var card = el("article", "card" + (opts.clampSummary ? " card-clamp" : ""));
   var h = el("h3");
   var a = el("a", null, e.name);
   a.href = "#/entry/" + escId(e.id);
   a.setAttribute("data-preview", e.id);
   h.appendChild(a); card.appendChild(h);
   var meta = el("div", "meta-row");
-  if (e.volume_number != null) meta.appendChild(el("span", null, "Volume " + e.volume_number + (e.volume_title ? ": " + e.volume_title : "")));
+  if (!opts.hideVolume && e.volume_number != null) meta.appendChild(el("span", null, "Volume " + e.volume_number + (e.volume_title ? ": " + e.volume_title : "")));
   if (e.category) meta.appendChild(el("span", null, e.category));
   if (e.latin_name) { var li = el("span", null, e.latin_name); li.style.fontStyle = "italic"; meta.appendChild(li); }
   var badge = safetyBadge(e.safety_level);
@@ -215,6 +215,30 @@ function entryLinkBtn(item) {
   b.type = "button";
   b.setAttribute("data-preview", item.id);
   return b;
+}
+
+/* Volumes list, fetched once and cached for title lookups. */
+var volumesCachePromise = null;
+function getVolumes() {
+  if (!volumesCachePromise) {
+    volumesCachePromise = apiSoft("/api/volumes").then(function (data) {
+      return asArray(data, ["volumes", "results"]).map(normVolume);
+    });
+  }
+  return volumesCachePromise;
+}
+
+/* Empty state for an index that is still being built: one sentence plus
+   two ways onward, never a dead end. */
+function indexBuildingBlock(sentence) {
+  var box = el("div", "card");
+  box.appendChild(el("p", null, sentence));
+  var row = el("p", "empty-actions");
+  var b1 = el("a", "btn btn-small", "Browse by volume"); b1.href = "#/#volumes";
+  var b2 = el("a", "btn btn-small", "Search the book"); b2.href = "#/search";
+  row.appendChild(b1); row.appendChild(document.createTextNode(" ")); row.appendChild(b2);
+  box.appendChild(row);
+  return box;
 }
 
 /* ---------- typed verb labels for connection groups ---------- */
@@ -348,6 +372,17 @@ function viewHome() {
   apiSoft("/api/today").then(function (t) {
     strip.innerHTML = "";
     if (!t || typeof t !== "object") { strip.appendChild(el("span", null, "Today: moon and timing will appear here when the almanac is connected.")); return; }
+    /* Almanac line: "Friday, December 11 · New Moon · Venus day". */
+    var dateMatch = typeof t.date === "string" ? t.date.match(/(\d{4})-(\d{2})-(\d{2})/) : null;
+    if (t.weekday && dateMatch && t.moon_phase) {
+      var MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+      var line = t.weekday + ", " + MONTHS[parseInt(dateMatch[2], 10) - 1] + " " + parseInt(dateMatch[3], 10) + " \u00B7 " + t.moon_phase;
+      if (t.planetary_day_ruler) line += " \u00B7 " + t.planetary_day_ruler + " day";
+      strip.appendChild(el("span", null, line));
+      if (t.moon_sign) strip.appendChild(el("span", null, "Moon in " + t.moon_sign));
+      if (t.festival) { var fs = el("span"); var fst = el("strong", null, "Near festival: "); fs.appendChild(fst); fs.appendChild(document.createTextNode(t.festival)); strip.appendChild(fs); }
+      return;
+    }
     var bits = [];
     if (t.date) bits.push(["Date", t.date]);
     if (t.moon_phase) bits.push(["Moon", t.moon_phase]);
@@ -453,7 +488,7 @@ function viewVolume(num, params) {
   root.appendChild(bc);
   var h = el("h1", null, "Volume " + num); root.appendChild(h);
   var status = el("p", "loading", "Loading entries..."); root.appendChild(status);
-  var list = el("ul", "card-list"); root.appendChild(list);
+  var list = el("ul", "card-list card-list-compact"); root.appendChild(list);
   var pager = el("div", "prev-next"); root.appendChild(pager);
   setView(root, "Volume " + num);
   var offset = parseInt(params.get("offset") || "0", 10) || 0;
@@ -474,7 +509,7 @@ function viewVolume(num, params) {
     items.forEach(function (e) { var c = (normEntry(e) || {}).category || ""; (byCat[c] = byCat[c] || []).push(e); });
     Object.keys(byCat).sort().forEach(function (cat) {
       if (cat) { var li = el("li"); li.appendChild(el("h2", null, cat)); list.appendChild(li); }
-      byCat[cat].forEach(function (e) { var li2 = el("li"); li2.appendChild(entryCard(e)); list.appendChild(li2); });
+      byCat[cat].forEach(function (e) { var li2 = el("li"); li2.appendChild(entryCard(e, { hideVolume: true, clampSummary: true })); list.appendChild(li2); });
     });
     if (offset > 0) { var prev = el("a", null, "Previous entries"); prev.href = "#/volume/" + num + "?offset=" + Math.max(0, offset - limit); pager.appendChild(prev); }
     if ((total != null && offset + items.length < total) || items.length === limit) {
@@ -530,9 +565,57 @@ function renderEntry(root, e) {
   if (e.tradition) meta.appendChild(el("span", null, "Tradition: " + e.tradition));
   if (e.evidence_grade) meta.appendChild(el("span", null, "Evidence: " + e.evidence_grade));
   if (e.closed_practice) meta.appendChild(el("span", null, "Closed practice: handle with respect, read before doing"));
-  if (e.status && e.status !== "built") meta.appendChild(el("span", null, "Status: " + titleCase(e.status)));
   if (meta.children.length) head.appendChild(meta);
   root.appendChild(head);
+
+  /* Context line for entries with no summary yet: where this page sits. */
+  if (!e.summary && e.volume_number != null) {
+    var ctxLine = el("p", "entry-context");
+    function ctxText(volTitle) {
+      return "Volume " + e.volume_number + (volTitle ? " \u00B7 " + volTitle : "") + (e.category ? " \u00B7 " + e.category : "");
+    }
+    ctxLine.textContent = ctxText(e.volume_title);
+    root.appendChild(ctxLine);
+    if (!e.volume_title) {
+      getVolumes().then(function (vols) {
+        var v = vols.filter(function (x) { return String(x.number) === String(e.volume_number); })[0];
+        if (v && v.title) ctxLine.textContent = ctxText(v.title);
+      });
+    }
+  }
+
+  /* Build state, in plain words. Built entries need no card. */
+  if (e.status === "catalog") {
+    var statusCard = el("section", "status-card");
+    statusCard.setAttribute("aria-label", "Catalog record");
+    statusCard.appendChild(el("h2", null, "Catalog record"));
+    statusCard.appendChild(el("p", null, "The full entry for " + e.name + " is still being written. This page holds its place in the book. Your notes, favorites, and journal links on this page already work, and the full text will appear here when it is ready."));
+    root.appendChild(statusCard);
+  } else if (e.status === "duplicate") {
+    var dupCard = el("section", "status-card");
+    dupCard.setAttribute("aria-label", "Merged entry");
+    dupCard.appendChild(el("h2", null, "Merged entry"));
+    var canon = (e.canonical_entry && typeof e.canonical_entry === "object") ? e.canonical_entry
+      : (e.canonical && typeof e.canonical === "object") ? e.canonical : null;
+    var canonName = (canon && (canon.name || canon.title)) || e.canonical_name || e.duplicate_of_name || null;
+    var canonId = (canon && canon.id) || e.canonical_id || e.duplicate_of || null;
+    var dupP = el("p");
+    if (canonName && canonId) {
+      dupP.appendChild(document.createTextNode("This entry was merged into "));
+      var canonLink = el("a", null, canonName); canonLink.href = "#/entry/" + escId(canonId);
+      dupP.appendChild(canonLink); dupP.appendChild(document.createTextNode("."));
+    } else if (canonName) {
+      dupP.textContent = "This entry was merged into " + canonName + ".";
+    } else if (canonId) {
+      dupP.appendChild(document.createTextNode("This entry was merged into "));
+      var canonLink2 = el("a", null, "its canonical entry"); canonLink2.href = "#/entry/" + escId(canonId);
+      dupP.appendChild(canonLink2); dupP.appendChild(document.createTextNode("."));
+    } else {
+      dupP.textContent = "This entry was merged into its canonical entry elsewhere in the book.";
+    }
+    dupCard.appendChild(dupP);
+    root.appendChild(dupCard);
+  }
 
   /* Safety strip: directly under the title, before the description. */
   var safety = safetyInfo(e);
@@ -624,9 +707,12 @@ function renderEntry(root, e) {
   /* Connections, grouped, with context, backlinks included */
   var connSec = el("section", "connections");
   connSec.appendChild(el("h2", null, "Connections"));
-  var atlasLink = el("a", "btn btn-small", "Open the local map for this entry");
-  atlasLink.href = "#/atlas/" + escId(e.id);
-  connSec.appendChild(atlasLink);
+  var totalConn = e.edges_out.length + e.edges_in.length;
+  if (totalConn > 0) {
+    var atlasLink = el("a", "btn btn-small", "Open the local map for this entry");
+    atlasLink.href = "#/atlas/" + escId(e.id);
+    connSec.appendChild(atlasLink);
+  }
   var connGroups = {};
   function connGroupFor(type, dir) {
     var k = type + "|" + dir;
@@ -717,7 +803,8 @@ function renderEntry(root, e) {
 function buildMyLayer(e) {
   var sec = el("section", "my-layer");
   sec.setAttribute("aria-label", "My layer for this entry");
-  sec.appendChild(el("p", "my-kicker", "My layer. Private, and kept apart from the sourced entry above."));
+  sec.appendChild(el("p", "my-kicker", "My layer \u00B7 Private"));
+  sec.appendChild(el("p", "my-note", "Kept apart from the sourced entry above. Only you can see this."));
   sec.appendChild(el("h2", null, "My notes on " + e.name));
   var my = e.my || {};
   var isFav = !!my.is_favorite;
@@ -848,6 +935,20 @@ function viewSearch(params) {
     if (params.get(f.key)) { var o = el("option", null, params.get(f.key)); o.value = params.get(f.key); o.selected = true; sel.appendChild(o); }
     lab.appendChild(sel); filterPanel.appendChild(lab);
   });
+  /* Facets live behind a Filters toggle so results start near the top.
+     The panel opens on its own when the URL already carries a filter. */
+  var activeFilters = FACET_DEFS.filter(function (f) { return !!params.get(f.key); }).length;
+  var filtersBtn = el("button", "btn filters-toggle", activeFilters ? "Filters \u00B7 " + activeFilters + " active" : "Filters");
+  filtersBtn.type = "button";
+  filtersBtn.setAttribute("aria-expanded", String(activeFilters > 0));
+  filtersBtn.setAttribute("aria-controls", "facetPanel");
+  filterPanel.id = "facetPanel";
+  filterPanel.hidden = activeFilters === 0;
+  filtersBtn.addEventListener("click", function () {
+    filterPanel.hidden = !filterPanel.hidden;
+    filtersBtn.setAttribute("aria-expanded", String(!filterPanel.hidden));
+  });
+  form.appendChild(filtersBtn);
   form.appendChild(filterPanel);
   var sortRow = el("div", "sort-row");
   var sLab = el("label", "field", "Sort results by");
@@ -926,8 +1027,16 @@ function noResultsItem(data, params) {
   return li;
 }
 function fillFacets(panel, params) {
+  /* A facet with no real choices yet is pure clutter: hide its group. */
+  function hideEmptyGroups() {
+    panel.querySelectorAll("select[data-facet]").forEach(function (sel) {
+      var hasChoice = Array.prototype.some.call(sel.options, function (o) { return o.value !== ""; });
+      var lab = sel.closest ? sel.closest("label") : null;
+      if (lab) lab.hidden = !hasChoice;
+    });
+  }
   apiSoft("/api/facets").then(function (f) {
-    if (!f) return;
+    if (!f) { hideEmptyGroups(); return; }
     var map = {
       volume: f.volumes || f.volume, intention: f.intentions || f.intention,
       element: f.elements || f.element, planet: f.planets || f.planet, safety: f.safety_levels || f.safety
@@ -946,6 +1055,7 @@ function fillFacets(panel, params) {
         sel.appendChild(o);
       });
     });
+    hideEmptyGroups();
   });
 }
 
@@ -1007,7 +1117,12 @@ function viewIntentions() {
   api("/api/intentions").then(function (data) {
     var items = asArray(data, ["intentions", "results"]);
     list.innerHTML = "";
-    if (!items.length) { list.appendChild(el("li", "empty-note", "No intentions are indexed yet.")); return; }
+    if (!items.length) {
+      var emptyLi = el("li");
+      emptyLi.appendChild(indexBuildingBlock("The intention index is still being built, so no intentions are gathered here yet. The book itself is open: browse it by volume, or search for what you need."));
+      list.appendChild(emptyLi);
+      return;
+    }
     items.forEach(function (it) {
       var name = typeof it === "string" ? it : (it.name || it.intention || it.title || "");
       if (!name) return;
@@ -1059,7 +1174,7 @@ function viewMaterials() {
       });
       root.appendChild(row);
     });
-    if (!shown) root.appendChild(el("p", "empty-note", "No material index yet. Try the search door with the name of what you have."));
+    if (!shown) root.appendChild(indexBuildingBlock("The material index is still being built, so nothing is gathered here yet. The book itself is open: browse it by volume, or search for the name of what you have."));
   });
 }
 
@@ -1505,6 +1620,7 @@ function initChrome() {
   document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") { closePreview(); panel.hidden = true; } });
 
   var gInput = document.getElementById("globalSearchInput");
+  gInput.setAttribute("placeholder", "Search the book...");
   var gBox = document.getElementById("globalSuggest");
   attachAutocomplete(gInput, gBox);
   document.getElementById("globalSearchForm").addEventListener("submit", function (ev) {

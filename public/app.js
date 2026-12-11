@@ -433,7 +433,7 @@ function viewHome() {
 
   var doors = el("div", "doors");
   [
-    { kicker: "Door one", title: "Browse by Volume", text: "Read the book in its own order, volume by volume, the way it was written.", href: "#volumes" },
+    { kicker: "Door one", title: "Browse by Volume", text: "Read the book in its own order, volume by volume, the way it was written.", href: "#/browse" },
     { kicker: "Door two", title: "Start from an Intention", text: "Begin with what you want to do: protect, heal, attract, banish, dream, divine, and more.", href: "#/intentions" },
     { kicker: "Door three", title: "Start from a Material", text: "Begin with what is already in your hands: an herb, a stone, a color, a day, a moon phase.", href: "#/materials" },
     { kicker: "Door four", title: "Search", text: "Search names, folk names, Latin names, intentions, and the full text of every entry.", href: "#/search" }
@@ -496,6 +496,11 @@ function viewHome() {
   for (var si = 0; si < 4; si++) { var sli = el("li"); sli.appendChild(el("div", "skel skel-row")); list.appendChild(sli); }
   volSection.appendChild(list); root.appendChild(volSection);
   setView(root, "Home");
+  fillVolumeList(list);
+}
+
+/* Shared by Home and the Browse tab: the canonical 18-volume list. */
+function fillVolumeList(list) {
   api("/api/volumes").then(function (data) {
     var vols = asArray(data, ["volumes", "results"]).map(normVolume);
     list.innerHTML = "";
@@ -511,6 +516,18 @@ function viewHome() {
     });
     if (!vols.length) list.appendChild(el("li", null, "No volumes returned yet."));
   }).catch(function (err) { list.innerHTML = ""; list.appendChild(el("li", null, "Volumes could not be loaded. " + err.message)); });
+}
+
+/* ---------- views: browse (the volume list as its own tab) ---------- */
+function viewBrowse() {
+  var root = el("div");
+  root.appendChild(el("h1", null, "Browse by Volume"));
+  root.appendChild(el("p", "lead-summary measure", "The whole book in its own order. Open a volume to read it entry by entry, the way it was written."));
+  var list = el("ul", "volume-grid");
+  for (var si = 0; si < 6; si++) { var sli = el("li"); sli.appendChild(el("div", "skel skel-row")); list.appendChild(sli); }
+  root.appendChild(list);
+  setView(root, "Browse by Volume");
+  fillVolumeList(list);
 }
 
 /* ---------- views: volume ---------- */
@@ -1661,48 +1678,140 @@ function renderJournalEditor(wrap, j, reload) {
   var first = form.querySelector("input, select, textarea"); if (first) first.focus();
 }
 
-/* ---------- global chrome: search, settings, export, offline ---------- */
+/* ---------- views: mine (personal hub) and my notes ---------- */
+function exportPersonalLayer() {
+  fetch("/api/me/export").then(function (res) {
+    if (!res.ok) throw new Error("export failed");
+    return res.blob();
+  }).then(function (blob) {
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "book-of-shadows-my-layer.json";
+    document.body.appendChild(a); a.click(); a.remove();
+    window.setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+    toast("Your personal layer was downloaded. Keep it somewhere safe.");
+  }).catch(function () { toast("Export could not be completed just now."); });
+}
+
+function viewMine() {
+  var root = el("div", "mine-hub");
+  root.appendChild(el("p", "my-kicker", "My layer"));
+  root.appendChild(el("h1", null, "Mine"));
+  root.appendChild(el("p", "measure", "Everything in your layer: the entries you saved, the collections you built, your journal, and your notes. Only you see any of this. It is kept apart from the sourced entries."));
+  var list = el("div", "mine-list");
+  root.appendChild(list);
+  var rows = [
+    { href: "#/favorites", title: "Favorites", desc: "Entries you saved for quick return.", path: "/api/me/favorites", keys: ["favorites", "entries", "results"], noun: "saved" },
+    { href: "#/collections", title: "Collections", desc: "Groups you build yourself: a working, a season, a study list.", path: "/api/me/collections", keys: ["collections", "results"], noun: "collections" },
+    { href: "#/journal", title: "Journal", desc: "What you did, and what answered. Results are filled in later.", path: "/api/me/journal", keys: ["journal", "entries", "results"], noun: "entries" },
+    { href: "#/notes", title: "My notes", desc: "Every note you have written, across all entries.", path: "/api/me/notes", keys: ["notes", "results"], noun: "notes" }
+  ];
+  rows.forEach(function (r) {
+    var a = el("a", "mine-row"); a.href = r.href;
+    var main = el("span", "mine-row-main");
+    main.appendChild(el("span", "mine-row-title", r.title));
+    main.appendChild(el("span", "mine-row-desc", r.desc));
+    a.appendChild(main);
+    var count = el("span", "mine-row-count", "");
+    a.appendChild(count);
+    list.appendChild(a);
+    apiSoft(r.path).then(function (data) {
+      if (!data) return;
+      var n = asArray(data, r.keys).length;
+      count.textContent = n + " " + r.noun;
+    });
+  });
+  var exportBox = el("div", "mine-export");
+  exportBox.appendChild(el("p", null, "Your notes can never be stranded here. Export any time."));
+  var expBtn = el("button", "btn", "Download my personal layer (JSON)"); expBtn.type = "button";
+  expBtn.addEventListener("click", exportPersonalLayer);
+  exportBox.appendChild(expBtn);
+  root.appendChild(exportBox);
+  setView(root, "Mine");
+}
+
+function viewNotes() {
+  var root = el("div");
+  root.appendChild(el("p", "my-kicker", "My layer"));
+  root.appendChild(el("h1", null, "My notes"));
+  root.appendChild(el("p", "measure", "Every note in your layer, newest first. Each note belongs to one entry; open the entry to add or change notes in context."));
+  var wrap = el("div");
+  wrap.appendChild(el("p", "loading", "Loading your notes..."));
+  root.appendChild(wrap);
+  setView(root, "My notes");
+  api("/api/me/notes").then(function (data) {
+    var notes = asArray(data, ["notes", "results"]);
+    wrap.innerHTML = "";
+    if (!notes.length) {
+      wrap.appendChild(el("p", "empty-note", "No notes yet. Open any entry and write your first note in its My layer section."));
+      return;
+    }
+    var nameLinks = {};
+    notes.forEach(function (n) {
+      var item = el("div", "note-item mine-note");
+      item.appendChild(el("p", null, n.body || n.text || ""));
+      var when = n.updated_at || n.created_at;
+      if (when) item.appendChild(el("time", null, String(when).slice(0, 10)));
+      var open = el("a", "entry-link", "Open the entry");
+      open.href = "#/entry/" + escId(n.entry_id);
+      item.appendChild(open);
+      if (n.entry_id) (nameLinks[n.entry_id] = nameLinks[n.entry_id] || []).push(open);
+      var del = el("button", "btn btn-small btn-danger", "Delete note"); del.type = "button";
+      del.addEventListener("click", function () {
+        api("/api/me/notes/" + n.id, { method: "DELETE" }).then(function () {
+          toast("Note deleted.");
+          viewNotes();
+        }).catch(function () { toast("That note could not be deleted."); });
+      });
+      var acts = el("div", "my-actions"); acts.appendChild(del); item.appendChild(acts);
+      wrap.appendChild(item);
+    });
+    /* Fill in entry names where the API gives them, capped so a long
+       history does not fan out into hundreds of requests. */
+    Object.keys(nameLinks).slice(0, 24).forEach(function (eid) {
+      apiSoft("/api/entries/" + escId(eid)).then(function (raw) {
+        if (!raw) return;
+        var e = normEntry(raw);
+        if (e && e.name) nameLinks[eid].forEach(function (a) { a.textContent = "Open " + e.name; });
+      });
+    });
+  }).catch(function (err) { wrap.innerHTML = ""; wrap.appendChild(errorBox("Your notes could not be loaded", err, "#/notes")); });
+}
+
+/* ---------- global chrome: top bar, bottom nav, reader sheet, offline ---------- */
+var readerReturnFocus = null;
+function openReaderSheet() {
+  var panel = document.getElementById("readerPanel");
+  var backdrop = document.getElementById("readerBackdrop");
+  readerReturnFocus = document.activeElement;
+  panel.hidden = false;
+  backdrop.hidden = false;
+  var first = panel.querySelector("input");
+  if (first) first.focus();
+}
+function closeReaderSheet() {
+  var panel = document.getElementById("readerPanel");
+  var backdrop = document.getElementById("readerBackdrop");
+  if (panel.hidden) return;
+  panel.hidden = true;
+  backdrop.hidden = true;
+  if (readerReturnFocus && readerReturnFocus.focus) readerReturnFocus.focus();
+}
 function initChrome() {
   applySettings();
   var panel = document.getElementById("readerPanel");
-  document.getElementById("readerBtn").addEventListener("click", function () {
-    panel.hidden = !panel.hidden;
-    if (!panel.hidden) panel.querySelector("input").focus();
-  });
-  document.getElementById("readerClose").addEventListener("click", function () { panel.hidden = true; });
+  document.getElementById("readerBtn").addEventListener("click", openReaderSheet);
+  document.getElementById("readerClose").addEventListener("click", closeReaderSheet);
+  document.getElementById("readerBackdrop").addEventListener("click", closeReaderSheet);
   panel.addEventListener("change", function (ev) {
     var n = ev.target.name;
     if (n === "theme" || n === "font" || n === "fontsize") { settings[n] = ev.target.value; applySettings(); }
   });
   document.getElementById("previewClose").addEventListener("click", closePreview);
-  document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") { closePreview(); panel.hidden = true; } });
+  document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") { closePreview(); closeReaderSheet(); } });
 
-  var gInput = document.getElementById("globalSearchInput");
-  gInput.setAttribute("placeholder", "Search the book...");
-  var gBox = document.getElementById("globalSuggest");
-  attachAutocomplete(gInput, gBox);
-  document.getElementById("globalSearchForm").addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    var q = gInput.value.trim();
-    location.hash = q ? "#/search?q=" + encodeURIComponent(q) : "#/search";
-  });
-
-  document.getElementById("exportBtn").addEventListener("click", function () {
-    fetch("/api/me/export").then(function (res) {
-      if (!res.ok) throw new Error("export failed");
-      return res.blob();
-    }).then(function (blob) {
-      var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "book-of-shadows-my-layer.json";
-      document.body.appendChild(a); a.click(); a.remove();
-      window.setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
-      toast("Your personal layer was downloaded. Keep it somewhere safe.");
-    }).catch(function () { toast("Export could not be completed just now."); });
-  });
-
-  var badge = document.getElementById("offlineBadge");
-  function setOffline() { badge.hidden = navigator.onLine; }
+  var strip = document.getElementById("offlineStrip");
+  function setOffline() { strip.hidden = navigator.onLine; }
   window.addEventListener("online", setOffline);
   window.addEventListener("offline", setOffline);
   setOffline();
@@ -1712,6 +1821,27 @@ function initChrome() {
       navigator.serviceWorker.register("/sw.js").catch(function () { /* app still works online */ });
     });
   }
+}
+
+/* Bottom nav: which tab owns the current route. Entry and atlas pages are
+   book content reached through Browse or Search, so they light Browse;
+   the intention and material doors light Home, where the doors live. */
+function tabForRoute(p) {
+  if (!p.length) return "home";
+  switch (p[0]) {
+    case "browse": case "volume": case "entry": case "atlas": return "browse";
+    case "search": return "search";
+    case "journal": return "journal";
+    case "mine": case "favorites": case "collections": case "notes": return "mine";
+    default: return "home";
+  }
+}
+function updateBottomNav(p) {
+  var active = tabForRoute(p);
+  document.querySelectorAll(".bottom-nav .tab").forEach(function (t) {
+    if (t.getAttribute("data-tab") === active) t.setAttribute("aria-current", "page");
+    else t.removeAttribute("aria-current");
+  });
 }
 
 /* ---------- router ---------- */
@@ -1727,7 +1857,9 @@ function route() {
   closePreview();
   var r = parseHash();
   var p = r.parts;
+  updateBottomNav(p);
   if (!p.length) return viewHome();
+  if (p[0] === "browse") return viewBrowse();
   if (p[0] === "volume" && p[1]) return viewVolume(p[1], r.params);
   if (p[0] === "entry" && p[1]) return viewEntry(p.slice(1).join("/"));
   if (p[0] === "search") return viewSearch(r.params);
@@ -1735,6 +1867,8 @@ function route() {
   if (p[0] === "intention" && p[1]) return viewIntention(p[1]);
   if (p[0] === "materials") return viewMaterials();
   if (p[0] === "atlas" && p[1]) return viewAtlas(p.slice(1).join("/"), r.params);
+  if (p[0] === "mine") return viewMine();
+  if (p[0] === "notes") return viewNotes();
   if (p[0] === "favorites") return viewFavorites();
   if (p[0] === "collections") return viewCollections(r.params);
   if (p[0] === "journal") return viewJournal(r.params);

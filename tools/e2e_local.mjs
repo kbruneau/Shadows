@@ -151,6 +151,31 @@ if (jId) {
   r = await call(`/api/me/journal/${jId}`, { method: 'PUT', user: A, body: { results: 'Felt calmer the next day' } });
   check('deferred Results filled in later via PUT', r.status === 200, JSON.stringify(r.body).slice(0, 160));
 }
+// Phase 0 additions: lenses storage + reading progress.
+r = await call('/api/me/lenses', { method: 'POST', user: A, body: { name: 'Protection shelf', query: 'protection', filters: { volume: '1', intention: 'protection' } } });
+const lensId = r.body.lens?.id;
+check('A creates a lens', (r.status === 200 || r.status === 201) && !!lensId, JSON.stringify(r.body).slice(0, 160));
+r = await call('/api/me/lenses', { user: A });
+check('A lists own lenses with parsed filters', r.body.lenses?.length === 1 && r.body.lenses[0].filters?.intention === 'protection');
+r = await call(`/api/me/lenses/${lensId}`, { user: B });
+check('B cannot read A lens (404)', r.status === 404);
+r = await call(`/api/me/lenses/${lensId}`, { method: 'PUT', user: B, body: { name: 'Hijacked' } });
+check('B cannot update A lens (404)', r.status === 404);
+r = await call(`/api/me/lenses/${lensId}`, { method: 'PUT', user: A, body: { filters: { element: 'fire' } } });
+check('A updates lens filters', r.status === 200 && r.body.lens?.filters?.element === 'fire', JSON.stringify(r.body).slice(0, 160));
+r = await call(`/api/me/lenses/${lensId}/use`, { method: 'POST', user: A });
+check('lens use touch sets last_used_at', r.status === 200 && !!r.body.lens?.last_used_at);
+r = await call('/api/me/read', { method: 'POST', user: A, body: { entry_id: 'V1-FND-001', scroll_fraction: 0.42 } });
+check('mark read accepts scroll_fraction', r.status === 200 && r.body.scroll_fraction === 0.42, JSON.stringify(r.body).slice(0, 120));
+r = await call('/api/me/read', { method: 'POST', user: A, body: { entry_id: 'V1-FND-001', scroll_fraction: 1.7 } });
+check('scroll_fraction out of range rejected', r.status === 400);
+r = await call('/api/me/continue', { user: A });
+check('continue returns scroll_fraction', r.body.recently_read?.some((x) => x.id === 'V1-FND-001' && x.scroll_fraction === 0.42), JSON.stringify(r.body.recently_read || []).slice(0, 200));
+r = await call('/api/me/progress', { user: A });
+check('progress returns per-volume aggregates + global', Array.isArray(r.body.volumes) && r.body.volumes.length === 18 && typeof r.body.global?.percent_read === 'number', JSON.stringify(r.body.global || {}));
+check('progress counts built entries as denominator', r.body.volumes.every((v) => v.built_entries <= v.total_entries && v.percent_read <= 100));
+r = await call(`/api/me/lenses/${lensId}`, { method: 'DELETE', user: A });
+check('A deletes own lens', r.status === 200 && r.body.deleted === true);
 r = await call('/api/me/export', { user: A });
 check('A export contains A note', JSON.stringify(r.body).includes('Kyle note on Samigina'));
 r = await call('/api/me/export', { user: B });

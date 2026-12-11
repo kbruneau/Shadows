@@ -1330,19 +1330,31 @@ async function markRead(env, request, userId) {
   if (!(await entryExists(env, body.entry_id))) {
     return error(404, `Entry ${body.entry_id} not found`);
   }
+  // Phase 0 addition: optional scroll_fraction (0..1) so Continue reading
+  // can resume position. Only overwritten when the client sends it.
+  let fraction = null;
+  if (body.scroll_fraction !== undefined && body.scroll_fraction !== null) {
+    fraction = Number(body.scroll_fraction);
+    if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+      return error(400, 'scroll_fraction must be a number between 0 and 1');
+    }
+  }
   await env.DB.prepare(
-    `INSERT INTO reading_state (user_id, entry_id, read_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(user_id, entry_id) DO UPDATE SET read_at = datetime('now')`,
+    `INSERT INTO reading_state (user_id, entry_id, read_at, scroll_fraction)
+     VALUES (?, ?, datetime('now'), ?)
+     ON CONFLICT(user_id, entry_id) DO UPDATE SET
+       read_at = datetime('now'),
+       scroll_fraction = COALESCE(excluded.scroll_fraction, reading_state.scroll_fraction)`,
   )
-    .bind(userId, body.entry_id)
+    .bind(userId, body.entry_id, fraction)
     .run();
-  return json({ read: true, entry_id: body.entry_id }, 200, NO_STORE);
+  return json({ read: true, entry_id: body.entry_id, scroll_fraction: fraction }, 200, NO_STORE);
 }
 
 async function continueReading(env, userId) {
   const [recentRes, progressRes] = await Promise.all([
     env.DB.prepare(
-      `SELECT e.*, r.read_at FROM reading_state r
+      `SELECT e.*, r.read_at, r.scroll_fraction FROM reading_state r
          JOIN entries e ON e.id = r.entry_id
         WHERE r.user_id = ?
         ORDER BY r.read_at DESC LIMIT 10`,
@@ -1367,6 +1379,7 @@ async function continueReading(env, userId) {
       recently_read: recentRes.results.map((r) => ({
         ...entrySummary(r),
         read_at: r.read_at,
+        scroll_fraction: r.scroll_fraction ?? null,
       })),
       volume_progress: progressRes.results,
     },
@@ -1376,12 +1389,13 @@ async function continueReading(env, userId) {
 }
 
 async function exportPersonal(env, userId) {
-  const [notesRes, favRes, collectionsRes, journalRes, readRes] = await Promise.all([
+  const [notesRes, favRes, collectionsRes, journalRes, readRes, lensesRes] = await Promise.all([
     env.DB.prepare('SELECT * FROM notes WHERE user_id = ? ORDER BY created_at').bind(userId).all(),
     env.DB.prepare('SELECT entry_id, created_at FROM favorites WHERE user_id = ?').bind(userId).all(),
     env.DB.prepare('SELECT * FROM collections WHERE user_id = ? ORDER BY created_at').bind(userId).all(),
     env.DB.prepare('SELECT * FROM journal_entries WHERE user_id = ? ORDER BY entry_date').bind(userId).all(),
-    env.DB.prepare('SELECT entry_id, read_at FROM reading_state WHERE user_id = ?').bind(userId).all(),
+    env.DB.prepare('SELECT entry_id, read_at, scroll_fraction FROM reading_state WHERE user_id = ?').bind(userId).all(),
+    env.DB.prepare('SELECT * FROM lenses WHERE user_id = ? ORDER BY created_at').bind(userId).all(),
   ]);
 
   const collections = [];
@@ -1402,11 +1416,166 @@ async function exportPersonal(env, userId) {
     collections,
     journal_entries: journal,
     reading_state: readRes.results,
+    lenses: lensesRes.results.map(lensRow),
   };
   return json(payload, 200, {
     ...NO_STORE,
     'Content-Disposition': 'attachment; filename="book-of-shadows-personal-export.json"',
   });
+}
+
+// --- Lenses (Phase 0 storage; UI in Phase 5) --------------------------------
+// A Lens is a saved Search filter set. Filters use exactly the Search URL
+// param keys (volume, intention, element, planet, moon, day, tradition,
+// safety, has_image, favorites_only, sort). Applying a Lens is client-side;
+// POST /:id/use is the touch endpoint that keeps the list ordered by most
+// recently used (decision logged in DECISIONS.md).
+
+function lensRow(r) {
+  let filters = {};
+  try { filters = JSON.parse(r.filters || '{}'); } catch { filters = {}; }
+  return {
+    id: r.id,
+    name: r.name,
+    query: r.query,
+    filters,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+    last_used_at: r.last_used_at,
+  };
+}
+
+function cleanLensFilters(value) {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v === null || v === undefined || v === '') continue;
+    out[String(k)] = typeof v === 'boolean' ? v : String(v);
+  }
+  return out;
+}
+
+async function listLenses(env, userId) {
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM lenses WHERE user_id = ?
+      ORDER BY COALESCE(last_used_at, created_at) DESC, id DESC`,
+  )
+    .bind(userId)
+    .all();
+  return json({ lenses: results.map(lensRow) }, 200, NO_STORE);
+}
+
+async function createLens(env, request, userId) {
+  const body = await readBody(request);
+  if (!body || !body.name || !String(body.name).trim()) {
+    return error(400, 'POST /api/me/lenses requires {name}');
+  }
+  const filters = cleanLensFilters(body.filters);
+  if (filters === null) return error(400, 'filters must be a JSON object');
+  const res = await env.DB.prepare(
+    'INSERT INTO lenses (user_id, name, query, filters) VALUES (?, ?, ?, ?)',
+  )
+    .bind(userId, String(body.name).trim(), body.query ? String(body.query) : null, JSON.stringify(filters))
+    .run();
+  const row = await env.DB.prepare('SELECT * FROM lenses WHERE id = ? AND user_id = ?')
+    .bind(res.meta.last_row_id, userId)
+    .first();
+  return json({ lens: lensRow(row) }, 201, NO_STORE);
+}
+
+async function getLens(env, userId, lensId) {
+  const row = await env.DB.prepare('SELECT * FROM lenses WHERE id = ? AND user_id = ?')
+    .bind(lensId, userId)
+    .first();
+  if (!row) return error(404, 'Lens not found');
+  return json({ lens: lensRow(row) }, 200, NO_STORE);
+}
+
+async function updateLens(env, request, userId, lensId) {
+  const body = await readBody(request);
+  if (!body) return error(400, 'Requires a JSON body');
+  const existing = await env.DB.prepare('SELECT * FROM lenses WHERE id = ? AND user_id = ?')
+    .bind(lensId, userId)
+    .first();
+  if (!existing) return error(404, 'Lens not found');
+  const name = body.name !== undefined ? String(body.name).trim() : existing.name;
+  if (!name) return error(400, 'Lens name cannot be empty');
+  const query = body.query !== undefined ? (body.query ? String(body.query) : null) : existing.query;
+  let filtersJson = existing.filters;
+  if (body.filters !== undefined) {
+    const filters = cleanLensFilters(body.filters);
+    if (filters === null) return error(400, 'filters must be a JSON object');
+    filtersJson = JSON.stringify(filters);
+  }
+  await env.DB.prepare(
+    `UPDATE lenses SET name = ?, query = ?, filters = ?, updated_at = datetime('now')
+      WHERE id = ? AND user_id = ?`,
+  )
+    .bind(name, query, filtersJson, lensId, userId)
+    .run();
+  return getLens(env, userId, lensId);
+}
+
+async function deleteLens(env, userId, lensId) {
+  const res = await env.DB.prepare('DELETE FROM lenses WHERE id = ? AND user_id = ?')
+    .bind(lensId, userId)
+    .run();
+  if (!res.meta.changes) return error(404, 'Lens not found');
+  return json({ deleted: true }, 200, NO_STORE);
+}
+
+async function useLens(env, userId, lensId) {
+  const res = await env.DB.prepare(
+    `UPDATE lenses SET last_used_at = datetime('now') WHERE id = ? AND user_id = ?`,
+  )
+    .bind(lensId, userId)
+    .run();
+  if (!res.meta.changes) return error(404, 'Lens not found');
+  return getLens(env, userId, lensId);
+}
+
+// --- Reading progress (Phase 0 addition) ------------------------------------
+// Per-volume aggregates. percent_read uses BUILT entries as the denominator:
+// catalog-only entries cannot be read yet, so reads are counted against
+// built entries only.
+
+async function readingProgress(env, userId) {
+  const { results } = await env.DB.prepare(
+    `SELECT v.number AS volume_number, v.title,
+            COUNT(DISTINCT e.id) AS total_entries,
+            COUNT(DISTINCT CASE WHEN e.status = 'built' THEN e.id END) AS built_entries,
+            COUNT(DISTINCT CASE WHEN e.status = 'built' THEN r.entry_id END) AS read_entries
+       FROM volumes v
+       LEFT JOIN entries e ON e.volume_number = v.number
+       LEFT JOIN reading_state r ON r.entry_id = e.id AND r.user_id = ?
+      GROUP BY v.number
+      ORDER BY v.sort_order, v.number`,
+  )
+    .bind(userId)
+    .all();
+  const volumes = results.map((r) => ({
+    volume_number: r.volume_number,
+    title: r.title,
+    total_entries: r.total_entries,
+    built_entries: r.built_entries,
+    read_entries: r.read_entries,
+    percent_read: r.built_entries ? Math.round((r.read_entries / r.built_entries) * 1000) / 10 : 0,
+  }));
+  const totalBuilt = volumes.reduce((a, v) => a + v.built_entries, 0);
+  const totalRead = volumes.reduce((a, v) => a + v.read_entries, 0);
+  return json(
+    {
+      volumes,
+      global: {
+        total_read: totalRead,
+        total_built: totalBuilt,
+        percent_read: totalBuilt ? Math.round((totalRead / totalBuilt) * 1000) / 10 : 0,
+      },
+    },
+    200,
+    NO_STORE,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,6 +1676,26 @@ async function handleMe(env, request, url, segments) {
     return error(404, 'Not found');
   }
 
+  // /api/me/lenses[/:id[/use]]
+  if (resource === 'lenses') {
+    if (segments.length === 3) {
+      if (method === 'GET') return listLenses(env, userId);
+      if (method === 'POST') return createLens(env, request, userId);
+      return error(405, 'Method not allowed');
+    }
+    const lensId = Number.parseInt(segments[3], 10);
+    if (segments.length === 4) {
+      if (method === 'GET') return getLens(env, userId, lensId);
+      if (method === 'PUT') return updateLens(env, request, userId, lensId);
+      if (method === 'DELETE') return deleteLens(env, userId, lensId);
+      return error(405, 'Method not allowed');
+    }
+    if (segments.length === 5 && segments[4] === 'use' && method === 'POST') {
+      return useLens(env, userId, lensId);
+    }
+    return error(404, 'Not found');
+  }
+
   if (resource === 'export' && segments.length === 3 && method === 'GET') {
     return exportPersonal(env, userId);
   }
@@ -1515,6 +1704,9 @@ async function handleMe(env, request, url, segments) {
   }
   if (resource === 'continue' && segments.length === 3 && method === 'GET') {
     return continueReading(env, userId);
+  }
+  if (resource === 'progress' && segments.length === 3 && method === 'GET') {
+    return readingProgress(env, userId);
   }
 
   return error(404, 'Not found');

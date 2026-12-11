@@ -27,22 +27,55 @@ function parseMaybe(v, fallback) {
 function titleCase(s) {
   return String(s || "").replace(/_/g, " ").replace(/\b\w/g, function (c) { return c.toUpperCase(); });
 }
-function toast(msg) {
+function toast(msg, opts) {
+  opts = opts || {};
   var t = document.getElementById("toast");
-  t.textContent = msg; t.hidden = false;
+  t.innerHTML = "";
+  t.appendChild(el("span", null, msg));
+  if (opts.actionLabel && opts.onAction) {
+    var b = el("button", "toast-action", opts.actionLabel);
+    b.type = "button";
+    b.addEventListener("click", function () {
+      window.clearTimeout(toast._h);
+      t.hidden = true;
+      opts.onAction();
+    });
+    t.appendChild(document.createTextNode(" "));
+    t.appendChild(b);
+  }
+  t.hidden = false;
   window.clearTimeout(toast._h);
-  toast._h = window.setTimeout(function () { t.hidden = true; }, 3400);
+  toast._h = window.setTimeout(function () { t.hidden = true; }, opts.duration || 3400);
 }
+/* On failure the API's own error message rides on the thrown error as
+   err.serverMessage (verbatim) with err.fromServer set, so surfaces can
+   show the server's reason instead of a generic line (T-13). */
 function api(path, opts) {
   opts = opts || {};
   var init = { method: opts.method || "GET", headers: { "Accept": "application/json" } };
   if (opts.body != null) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
   return fetch(path, init).then(function (res) {
-    if (!res.ok) throw new Error("Request failed (" + res.status + ") for " + path);
+    if (!res.ok) {
+      return res.text().then(function (txt) {
+        var msg = null;
+        try { var parsed = JSON.parse(txt); msg = parsed && (parsed.error || parsed.message) || null; } catch (e) { /* not JSON */ }
+        var err = new Error(msg || ("Request failed (" + res.status + ") for " + path));
+        if (msg) { err.serverMessage = msg; err.fromServer = true; }
+        throw err;
+      });
+    }
     if (res.status === 204) return null;
     var ct = res.headers.get("content-type") || "";
     return ct.indexOf("json") >= 0 ? res.json() : res.text();
   });
+}
+function toRoman(n) {
+  var table = [[10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+  var out = "";
+  var x = parseInt(n, 10);
+  if (!x || x < 1) return String(n);
+  table.forEach(function (pair) { while (x >= pair[0]) { out += pair[1]; x -= pair[0]; } });
+  return out;
 }
 function apiSoft(path) { return api(path).catch(function () { return null; }); }
 
@@ -122,13 +155,18 @@ function normEntry(raw) {
   e.images = raw.images || e.images || [];
   e.claims = raw.claims || e.claims || [];
   e.sources = raw.sources || e.sources || [];
+  e.intentions = raw.intentions || e.intentions || [];
   e.my = raw.my || e.my || null;
   e.prev = raw.prev || e.prev || null;
   e.next = raw.next || e.next || null;
   e.volume_number = e.volume_number != null ? e.volume_number : e.volume;
   e.volume_title = e.volume_title || (raw.volume ? raw.volume.title : null);
-  e.edges_out = normEdges(raw.edges_out || e.edges_out, "out");
-  e.edges_in = normEdges(raw.edges_in || e.edges_in, "in");
+  /* The API groups edges as { edges: { outgoing: {type: [...]},
+     incoming: {type: [...]} } }; older shapes (edges_out / edges_in) are
+     still accepted defensively. */
+  var edgeGroups = (raw && raw.edges) || e.edges || {};
+  e.edges_out = normEdges(raw.edges_out || e.edges_out || edgeGroups.outgoing, "out");
+  e.edges_in = normEdges(raw.edges_in || e.edges_in || edgeGroups.incoming, "in");
   return e;
 }
 function normEdges(grouped, dir) {
@@ -140,9 +178,10 @@ function normEdges(grouped, dir) {
       type: type || item.relationship_type || item.type || "see_also",
       context: item.context || "",
       qualifier: item.qualifier || "",
-      id: other.id || item.target_entry_id || item.source_entry_id || "",
+      id: other.id || other.entry_id || item.entry_id || item.target_entry_id || item.source_entry_id || "",
       name: other.name || other.title || item.target_entry_id || item.source_entry_id || "Entry",
       summary: other.summary || "",
+      status: other.status || item.status || "",
       volume_number: other.volume_number != null ? other.volume_number : other.volume,
       safety_level: other.safety_level || null
     });
@@ -155,19 +194,38 @@ function normEdges(grouped, dir) {
   }
   return out;
 }
+/* Safety strip data: ordered, keyed parts so the renderer can link
+   lookalikes. The strip exists when the safety object has content, a
+   safety level is set, or the entry documents a closed practice. */
+var SAFETY_KEY_ORDER = ["toxicity", "lookalikes", "pets", "pregnancy", "allergies", "internal_use", "use", "water_safe", "sun_safe", "salt_safe", "handling", "notes"];
+var SAFETY_LABELS = {
+  toxicity: "Toxicity", lookalikes: "Lookalikes", pets: "Pets", pregnancy: "Pregnancy",
+  allergies: "Allergies", internal_use: "Internal use", use: "Use",
+  water_safe: "Water safe", sun_safe: "Sun safe", salt_safe: "Salt safe",
+  handling: "Handling", notes: "Notes"
+};
 function safetyInfo(e) {
   var s = e.safety || {};
   var parts = [];
-  ["toxicity", "pets", "pregnancy", "internal_use", "lookalikes", "notes", "allergies", "handling"].forEach(function (k) {
-    if (s[k]) parts.push({ label: titleCase(k), value: String(s[k]) });
+  var seen = {};
+  SAFETY_KEY_ORDER.forEach(function (k) {
+    var v = s[k];
+    if (v == null || v === "") return;
+    seen[k] = true;
+    parts.push({ key: k, label: SAFETY_LABELS[k] || titleCase(k), value: v });
   });
   Object.keys(s).forEach(function (k) {
-    if (parts.some(function (p) { return p.label === titleCase(k); })) return;
-    if (s[k]) parts.push({ label: titleCase(k), value: Array.isArray(s[k]) ? s[k].join(", ") : String(s[k]) });
+    if (seen[k]) return;
+    var v = s[k];
+    if (v == null || v === "") return;
+    parts.push({ key: k, label: titleCase(k), value: v });
   });
   var level = e.safety_level || (parts.length ? "caution" : null);
-  if (!parts.length && (!level || level === "none")) return null;
-  return { level: level || "caution", parts: parts };
+  var closed = !!e.closed_practice;
+  if (!parts.length && !closed && (!level || level === "none")) return null;
+  var lv = String(level || "caution").toLowerCase();
+  var danger = /toxic|restricted|high|poison/.test(lv);
+  return { level: level || "caution", danger: danger, parts: parts, closed: closed };
 }
 function safetyBadge(level) {
   if (!level || level === "none") return "";
@@ -183,14 +241,49 @@ function corrPairs(e, limit) {
   });
   return limit ? pairs.slice(0, limit) : pairs;
 }
-function corrLink(pair) {
+function corrLink(pair, nameToId) {
   var a = el("a", "tag", pair.value);
-  var facetKeys = { element: "element", planet: "planet", intention: "intention" };
-  var q = {};
-  if (facetKeys[pair.key]) q[facetKeys[pair.key]] = pair.value; else q.q = pair.value;
-  a.href = "#/search?" + new URLSearchParams(q).toString();
+  var direct = nameToId && nameToId[String(pair.value).toLowerCase()];
+  if (direct) {
+    a.href = "#/entry/" + escId(direct);
+  } else {
+    var facetKeys = { element: "element", planet: "planet", intention: "intention" };
+    var q = {};
+    if (facetKeys[pair.key]) q[facetKeys[pair.key]] = pair.value; else q.q = pair.value;
+    a.href = "#/search?" + new URLSearchParams(q).toString();
+  }
   a.title = titleCase(pair.key) + ": " + pair.value;
   return a;
+}
+/* Correspondence values are plain names, never ids. Build a name -> id
+   map from this entry's own edges so a value that names a linked entry
+   can go straight to that entry instead of a search. */
+function edgeNameMap(e) {
+  var map = {};
+  (e.edges_out || []).concat(e.edges_in || []).forEach(function (x) {
+    if (x.name && x.id) map[String(x.name).toLowerCase()] = x.id;
+  });
+  return map;
+}
+/* A correspondence value may carry a tradition qualifier in parentheses,
+   e.g. "Mars (Hoodoo)". Split it so the qualifier is shown, with the
+   varies-by-tradition marker, and never silently merged away. */
+function splitQualifier(value) {
+  var m = String(value).match(/^(.+?)\s*\(([^()]*)\)\s*$/);
+  if (!m) return { value: String(value), qualifier: "" };
+  return { value: m[1], qualifier: m[2] };
+}
+function corrValueNodes(pair, nameToId, asChip) {
+  var sq = splitQualifier(pair.value);
+  var link = corrLink({ key: pair.key, value: sq.value }, nameToId);
+  if (asChip) link.className = "tag corr-chip";
+  var nodes = [link];
+  if (sq.qualifier) {
+    nodes.push(el("span", "claim-note", " (" + sq.qualifier + ")"));
+    var marker = el("span", "varies-marker", "Varies by tradition");
+    nodes.push(marker);
+  }
+  return nodes;
 }
 
 /* ---------- shared UI pieces ---------- */
@@ -320,6 +413,7 @@ function trailStrip() {
   t.forEach(function (x) {
     var a = el("a", "tag trail-chip", x.name);
     a.href = "#/entry/" + escId(x.id);
+    a.setAttribute("data-nav-row", "");
     wrap.appendChild(a);
   });
   var clear = el("button", "btn btn-small btn-quiet", "Clear");
@@ -392,6 +486,77 @@ document.addEventListener("contextmenu", function (ev) {
   openPreview(t.getAttribute("data-preview"), t);
 });
 
+/* ---------- image viewer (E6) ----------
+   One tap opens a full-width viewer sheet: caption, arrows and swipe
+   between the entry's images, and closing restores the exact scroll
+   position the reader left. */
+function openImageViewer(list, startIndex, opener) {
+  if (!list.length) return;
+  var savedY = window.scrollY;
+  var idx = Math.min(Math.max(startIndex || 0, 0), list.length - 1);
+  var sheet = el("div", "image-viewer");
+  sheet.setAttribute("role", "dialog");
+  sheet.setAttribute("aria-modal", "true");
+  sheet.setAttribute("aria-label", "Image viewer");
+  var bar = el("div", "viewer-bar");
+  var counter = el("span", "viewer-count");
+  var closeBtn = el("button", "btn btn-small", "Close");
+  closeBtn.type = "button";
+  bar.appendChild(counter);
+  bar.appendChild(closeBtn);
+  sheet.appendChild(bar);
+  var img = el("img", "viewer-img");
+  sheet.appendChild(img);
+  var cap = el("p", "viewer-caption");
+  sheet.appendChild(cap);
+  var nav = el("div", "viewer-nav");
+  var prevB = el("button", "btn", "\u2190 Previous");
+  prevB.type = "button";
+  var nextB = el("button", "btn", "Next \u2192");
+  nextB.type = "button";
+  nav.appendChild(prevB);
+  nav.appendChild(nextB);
+  sheet.appendChild(nav);
+  function show() {
+    img.src = list[idx].src;
+    img.alt = list[idx].alt || "";
+    cap.textContent = list[idx].caption || "";
+    cap.hidden = !list[idx].caption;
+    counter.textContent = (idx + 1) + " of " + list.length;
+    prevB.disabled = list.length < 2;
+    nextB.disabled = list.length < 2;
+  }
+  function step(d) { idx = (idx + d + list.length) % list.length; show(); }
+  prevB.addEventListener("click", function () { step(-1); });
+  nextB.addEventListener("click", function () { step(1); });
+  var touchX = null;
+  sheet.addEventListener("touchstart", function (ev) { touchX = ev.changedTouches[0].clientX; }, { passive: true });
+  sheet.addEventListener("touchend", function (ev) {
+    if (touchX == null) return;
+    var dx = ev.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) > 40) step(dx < 0 ? 1 : -1);
+  }, { passive: true });
+  function onKey(ev) {
+    if (ev.key === "Escape") close();
+    else if (ev.key === "ArrowLeft") step(-1);
+    else if (ev.key === "ArrowRight") step(1);
+  }
+  function close() {
+    document.removeEventListener("keydown", onKey);
+    sheet.remove();
+    document.body.style.overflow = "";
+    window.scrollTo(0, savedY);
+    if (opener && opener.focus) opener.focus();
+  }
+  closeBtn.addEventListener("click", close);
+  document.addEventListener("keydown", onKey);
+  document.body.appendChild(sheet);
+  document.body.style.overflow = "hidden";
+  show();
+  closeBtn.focus();
+}
+
 /* ---------- views: home ---------- */
 function viewHome() {
   var root = el("div");
@@ -400,7 +565,7 @@ function viewHome() {
   root.appendChild(intro);
 
   var today = el("section"); today.setAttribute("aria-label", "Today");
-  var strip = el("div", "today-strip"); strip.appendChild(el("span", null, "Loading today..."));
+  var strip = el("div", "today-strip framed"); strip.appendChild(el("span", null, "Loading today..."));
   today.appendChild(strip); root.appendChild(today);
   apiSoft("/api/today").then(function (t) {
     strip.innerHTML = "";
@@ -437,8 +602,8 @@ function viewHome() {
     { kicker: "Door two", title: "Start from an Intention", text: "Begin with what you want to do: protect, heal, attract, banish, dream, divine, and more.", href: "#/intentions" },
     { kicker: "Door three", title: "Start from a Material", text: "Begin with what is already in your hands: an herb, a stone, a color, a day, a moon phase.", href: "#/materials" },
     { kicker: "Door four", title: "Search", text: "Search names, folk names, Latin names, intentions, and the full text of every entry.", href: "#/search" }
-  ].forEach(function (d) {
-    var a = el("a", "door"); a.href = d.href;
+  ].forEach(function (d, di) {
+    var a = el("a", di === 0 ? "door framed" : "door"); a.href = d.href;
     a.appendChild(el("span", "door-kicker", d.kicker));
     a.appendChild(el("h2", null, d.title));
     a.appendChild(el("p", null, d.text));
@@ -523,6 +688,21 @@ function viewBrowse() {
   var root = el("div");
   root.appendChild(el("h1", null, "Browse by Volume"));
   root.appendChild(el("p", "lead-summary measure", "The whole book in its own order. Open a volume to read it entry by entry, the way it was written."));
+  /* B3: on return visits to Browse, a slim continue card names the
+     last volume visited. Never on the first ever Browse open. */
+  var lastVol = null, browseSeen = false;
+  try {
+    lastVol = localStorage.getItem("bos-last-volume");
+    browseSeen = !!localStorage.getItem("bos-browse-seen");
+    localStorage.setItem("bos-browse-seen", "1");
+  } catch (e) { /* private mode */ }
+  if (lastVol && browseSeen) {
+    var cont = el("a", "continue-volume");
+    cont.href = "#/volume/" + encodeURIComponent(lastVol);
+    cont.appendChild(el("span", "continue-label", "Continue in Volume " + toRoman(lastVol)));
+    cont.appendChild(el("span", "continue-arrow", "\u2192"));
+    root.appendChild(cont);
+  }
   var list = el("ul", "volume-grid");
   for (var si = 0; si < 6; si++) { var sli = el("li"); sli.appendChild(el("div", "skel skel-row")); list.appendChild(sli); }
   root.appendChild(list);
@@ -557,8 +737,29 @@ function viewVolume(num, params) {
   bc.innerHTML = ""; var home = el("a", null, "Home"); home.href = "#/"; bc.appendChild(home);
   bc.appendChild(document.createTextNode(" \u203A Volume " + num));
   root.appendChild(bc);
-  var h = el("h1", null, "Volume " + num); root.appendChild(h);
-  if (VOLUME_INTROS[num]) root.appendChild(el("p", "volume-intro", VOLUME_INTROS[num]));
+  var cover = el("header", "volume-cover framed");
+  var h = el("h1", null, "Volume " + num); cover.appendChild(h);
+  /* B2: the intro shows in full on the first visit to a volume and
+     collapses to one line on later visits, with an expand link. */
+  if (VOLUME_INTROS[num]) {
+    var introP = el("p", "volume-intro", VOLUME_INTROS[num]);
+    cover.appendChild(introP);
+    var introKey = "bos-vol-intro-" + num;
+    var introSeen = false;
+    try { introSeen = !!localStorage.getItem(introKey); } catch (e) { /* private mode */ }
+    if (introSeen) {
+      introP.classList.add("intro-collapsed");
+      var aboutBtn = el("button", "btn btn-small btn-quiet", "About this volume");
+      aboutBtn.type = "button";
+      aboutBtn.addEventListener("click", function () { introP.classList.remove("intro-collapsed"); aboutBtn.remove(); });
+      cover.appendChild(aboutBtn);
+    } else {
+      try { localStorage.setItem(introKey, "1"); } catch (e) { /* ignore */ }
+    }
+  }
+  root.appendChild(cover);
+  /* B3: remember the last volume visited for the Browse continue card. */
+  try { localStorage.setItem("bos-last-volume", String(num)); } catch (e) { /* ignore */ }
   var status = el("p", "loading", "Loading entries..."); root.appendChild(status);
   var list = el("ul", "card-list card-list-compact"); root.appendChild(list);
   skeletonRowList(5, list);
@@ -579,9 +780,17 @@ function viewVolume(num, params) {
     status.remove();
     list.innerHTML = "";
     if (!items.length) { list.appendChild(el("li", "empty-note", "No entries in this volume yet.")); return; }
+    /* B1: category subheads and the entries inside them follow the
+       volume's own list order as the API returns it (sort_order first),
+       never an alphabetical re-sort. */
     var byCat = {};
-    items.forEach(function (e) { var c = (normEntry(e) || {}).category || ""; (byCat[c] = byCat[c] || []).push(e); });
-    Object.keys(byCat).sort().forEach(function (cat) {
+    var catOrder = [];
+    items.forEach(function (e) {
+      var c = (normEntry(e) || {}).category || "";
+      if (!byCat[c]) { byCat[c] = []; catOrder.push(c); }
+      byCat[c].push(e);
+    });
+    catOrder.forEach(function (cat) {
       if (cat) { var li = el("li"); li.appendChild(el("h2", null, cat)); list.appendChild(li); }
       byCat[cat].forEach(function (e) { var li2 = el("li"); li2.appendChild(entryCard(e, { hideVolume: true, clampSummary: true })); list.appendChild(li2); });
     });
@@ -593,31 +802,231 @@ function viewVolume(num, params) {
   }).catch(function (err) { list.innerHTML = ""; status.replaceWith(errorBox("This volume could not be loaded", err, "#/volume/" + num)); });
 }
 
+/* G5: connection group collapse states, remembered per entry and
+   group for the session (in memory; a fresh page load starts clean). */
+var connExpandMemory = {};
+
+/* ---------- family fields (entry step 8) ----------
+   The sections object carries family-specific fields. Each family has an
+   ordered key list taken from the spec; matching keys render in that
+   order with human labels, then any remaining keys in data order.
+   lore/history render with the description (step 9) and procedure after
+   Uses (step 10), so they are excluded here. Keys the corpus actually
+   uses today (technique, identification, preparation, care, cultivation)
+   are included alongside the spec's field names, and unknown keys fall
+   back to title-case labels, so no field is ever lost. */
+var FAMILY_ORDERS = {
+  2: ["epithets", "domains", "sacred_animals", "sacred_plants", "sacred_places", "offerings", "festival_dates", "genealogy", "iconography", "etiquette", "taboos", "syncretisms"],
+  3: ["botanical_family", "family", "identification", "parts_used", "medicinal_actions", "actions", "preparations", "preparation", "harvest_timing", "harvest", "storage", "shelf_life", "cultivation", "habitat", "range", "habitat_range", "lookalikes", "substitutions", "sustainability", "legal"],
+  4: ["mohs_hardness", "mohs", "chemical_formula", "formula", "crystal_system", "system", "mineral_family", "family", "identification", "chakra", "chakras", "zodiac", "water_safe", "sun_safe", "salt_safe", "toxicity", "natural_vs_synthetic", "synthetic", "misnomers", "origin", "cleansing", "charging", "care"],
+  6: ["pigment_source", "source_material", "material", "lightfastness", "toxicity", "cultural_variation", "shade_distinctions", "shades", "candle_meaning", "general_meaning", "meaning"],
+  7: ["ruler", "domains", "calculation", "calculation_rule", "avoid", "elections", "combined_elections", "timing"],
+  8: ["coordinates", "location", "accessibility", "orientation", "materials", "geometry", "festival_dates", "etiquette", "legal"],
+  9: ["habitat", "range", "habitat_range", "behaviour", "behavior", "folklore", "shadow_aspect", "role", "role_type", "season", "conservation", "legal", "earliest_source", "culture", "identification"],
+  10: ["folk_meaning", "psychological_meaning", "spiritual_meaning", "meaning_folk", "meaning_psychological", "meaning_spiritual", "variants", "dreamer_feeling", "feeling", "recurrence", "omen_valence", "valence", "source", "modern_symbol"],
+  11: ["alternate_names", "alt_names", "dates", "dates_by_tradition", "hemisphere", "origin", "foods", "activities", "rite_outline", "duration", "astronomical_anchor", "anchor"],
+  13: ["keywords", "upright", "reversed", "shadow", "element", "astrology", "symbolism", "yes_no", "timing", "changing_lines", "judge", "witness", "hebrew_letter"],
+  16: ["intent_family", "intention", "technique", "ingredients", "quantities", "substitutions", "timing", "steps", "words", "tools", "disposal", "safety", "ethics", "difficulty", "duration", "repeat"],
+  17: ["proportions", "parts", "ingredients", "method", "use", "substitutions", "shelf_life", "storage", "safety"],
+  18: ["rank", "sigil", "seal", "sigil_description", "office", "powers", "appearance", "legions", "planet", "metal", "direction", "paired_angel", "angel", "source_grimoire", "grimoire"]
+};
+var SECTION_LABELS = {
+  identification: "Identification", technique: "Technique", care: "Care and keeping",
+  cultivation: "Cultivation", preparation: "Preparation", preparations: "Preparations",
+  botanical_family: "Botanical family", family: "Family", parts_used: "Parts used",
+  medicinal_actions: "Medicinal actions (traditional claims)", actions: "Actions",
+  harvest_timing: "Harvest timing", harvest: "Harvest", storage: "Storage and shelf life",
+  shelf_life: "Shelf life", habitat: "Habitat and range", range: "Range",
+  habitat_range: "Habitat and range", lookalikes: "Lookalikes", substitutions: "Substitutions",
+  sustainability: "Sustainability and legal", legal: "Legal",
+  mohs_hardness: "Mohs hardness", mohs: "Mohs hardness", chemical_formula: "Chemical formula",
+  formula: "Formula", crystal_system: "Crystal system", system: "System",
+  mineral_family: "Mineral family", chakra: "Chakra", chakras: "Chakras", zodiac: "Zodiac",
+  water_safe: "Water safe", sun_safe: "Sun safe", salt_safe: "Salt safe", toxicity: "Toxicity",
+  natural_vs_synthetic: "Natural or synthetic", synthetic: "Synthetic and imitations",
+  misnomers: "Misnomers", origin: "Origin", cleansing: "Cleansing", charging: "Charging",
+  epithets: "Epithets", domains: "Domains", sacred_animals: "Sacred animals",
+  sacred_plants: "Sacred plants", sacred_places: "Sacred places", offerings: "Offerings",
+  festival_dates: "Festival dates", genealogy: "Genealogy", iconography: "Iconography",
+  etiquette: "Etiquette", taboos: "Taboos", syncretisms: "Syncretisms",
+  behaviour: "Behaviour", behavior: "Behaviour", folklore: "Folklore",
+  shadow_aspect: "Shadow aspect", role: "Role", role_type: "Role", season: "Season",
+  conservation: "Conservation and legal", earliest_source: "Earliest source", culture: "Culture",
+  pigment_source: "Pigment source", source_material: "Source material", material: "Material",
+  lightfastness: "Lightfastness", cultural_variation: "Cultural variation",
+  shade_distinctions: "Shade distinctions", shades: "Shades", candle_meaning: "Candle meaning",
+  general_meaning: "General meaning", meaning: "Meaning",
+  alternate_names: "Also called", alt_names: "Also called", dates: "Dates",
+  dates_by_tradition: "Dates by tradition", hemisphere: "Hemisphere", foods: "Foods",
+  activities: "Activities", rite_outline: "Rite outline", duration: "Duration",
+  astronomical_anchor: "Astronomical anchor", anchor: "Anchor",
+  keywords: "Keywords", upright: "Upright", reversed: "Reversed or shadow", shadow: "Shadow",
+  element: "Element", astrology: "Astrology", symbolism: "Symbolism", yes_no: "Yes or no",
+  timing: "Timing", changing_lines: "Changing lines", judge: "Judge", witness: "Witness",
+  hebrew_letter: "Hebrew letter",
+  folk_meaning: "Meaning: folk", psychological_meaning: "Meaning: psychological",
+  spiritual_meaning: "Meaning: spiritual", meaning_folk: "Meaning: folk",
+  meaning_psychological: "Meaning: psychological", meaning_spiritual: "Meaning: spiritual",
+  variants: "Variants by context", dreamer_feeling: "The dreamer's feeling", feeling: "Feeling",
+  recurrence: "Recurrence", omen_valence: "Omen valence", valence: "Omen valence",
+  source: "Source", modern_symbol: "Modern symbol",
+  coordinates: "Coordinates", location: "Location", accessibility: "Accessibility",
+  orientation: "Orientation", materials: "Materials", geometry: "Geometry",
+  intent_family: "Intent family", intention: "Intention", ingredients: "Ingredients",
+  quantities: "Quantities", steps: "Steps", words: "Words", tools: "Tools",
+  disposal: "Disposal", safety: "Safety and ethics", ethics: "Ethics", difficulty: "Difficulty",
+  repeat: "Repeat", proportions: "Proportions", parts: "Parts", method: "Method", use: "Use",
+  rank: "Rank", sigil: "Sigil", seal: "Seal", sigil_description: "Seal description",
+  office: "Office and powers", powers: "Powers", appearance: "Appearance", legions: "Legions",
+  planet: "Planet", metal: "Metal", direction: "Direction", paired_angel: "Paired angel",
+  angel: "Paired angel", source_grimoire: "Source grimoire", grimoire: "Source grimoire",
+  ruler: "Ruler", calculation: "Calculation", calculation_rule: "Calculation rule",
+  avoid: "Avoid", elections: "Elections", combined_elections: "Combined elections"
+};
+function sectionLabel(k) { return SECTION_LABELS[k] || titleCase(k); }
+/* Keys whose array values read best as linked chips (materials and the
+   things a working is made of). */
+var CHIP_KEYS = { ingredients: 1, materials: 1, tools: 1, parts_used: 1, offerings: 1, substitutions: 1, sacred_animals: 1, sacred_plants: 1, sacred_places: 1, epithets: 1, keywords: 1, lookalikes: 1, foods: 1 };
+function sectionHasContent(v) {
+  if (v == null || v === "") return false;
+  if (Array.isArray(v)) return v.some(sectionHasContent);
+  if (typeof v === "object") return Object.keys(v).some(function (k) { return sectionHasContent(v[k]); });
+  return String(v).trim() !== "";
+}
+function renderSectionValue(container, key, value, nameToId) {
+  if (typeof value === "string" || typeof value === "number") {
+    String(value).split(/\n{2,}/).forEach(function (para) { if (para.trim()) container.appendChild(el("p", null, para.trim())); });
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (CHIP_KEYS[key]) {
+      var row = el("p", "chip-row");
+      value.forEach(function (item) {
+        if (item == null || typeof item === "object") return;
+        row.appendChild(corrLink({ key: key, value: String(item) }, nameToId));
+        row.appendChild(document.createTextNode(" "));
+      });
+      if (row.children.length) { container.appendChild(row); return; }
+    }
+    var ul = el("ul");
+    value.forEach(function (item) {
+      if (item == null) return;
+      if (typeof item === "object") {
+        Object.keys(item).forEach(function (ik) {
+          if (sectionHasContent(item[ik])) ul.appendChild(el("li", null, sectionLabel(ik) + ": " + (Array.isArray(item[ik]) ? item[ik].join(", ") : String(item[ik]))));
+        });
+      } else if (String(item).trim()) ul.appendChild(el("li", null, String(item)));
+    });
+    if (ul.children.length) container.appendChild(ul);
+    return;
+  }
+  if (typeof value === "object") {
+    /* Nested object: labelled sub-list, e.g. folklore split by culture. */
+    var dl = el("dl", "sub-list");
+    Object.keys(value).forEach(function (ik) {
+      var iv = value[ik];
+      if (!sectionHasContent(iv)) return;
+      dl.appendChild(el("dt", null, sectionLabel(ik)));
+      var dd = el("dd");
+      if (Array.isArray(iv)) dd.textContent = iv.join(", ");
+      else if (typeof iv === "object") dd.textContent = Object.keys(iv).map(function (jk) { return sectionLabel(jk) + ": " + iv[jk]; }).join("; ");
+      else dd.textContent = String(iv);
+      dl.appendChild(dd);
+    });
+    if (dl.children.length) container.appendChild(dl);
+  }
+}
+/* Render step 8: family-ordered section fields. Returns the number of
+   sections rendered. lore/history/procedure are handled by steps 9-10. */
+function renderFamilySections(container, e, nameToId) {
+  var sections = e.sections || {};
+  var skip = { lore: 1, history: 1, procedure: 1 };
+  var order = FAMILY_ORDERS[e.volume_number] || [];
+  var keys = [];
+  order.forEach(function (k) { if (!skip[k] && sectionHasContent(sections[k])) keys.push(k); });
+  Object.keys(sections).forEach(function (k) {
+    if (skip[k] || keys.indexOf(k) >= 0) return;
+    if (sectionHasContent(sections[k])) keys.push(k);
+  });
+  keys.forEach(function (k) {
+    var sec = el("section", "entry-section");
+    sec.appendChild(el("h2", null, sectionLabel(k)));
+    renderSectionValue(sec, k, sections[k], nameToId);
+    if (sec.children.length > 1) container.appendChild(sec);
+  });
+  return keys.length;
+}
+/* E3 glance order: named types first in this order, the rest
+   alphabetically. Keys are matched loosely (moon_phase counts as Moon). */
+var GLANCE_ORDER = { intention: 0, element: 1, planet: 2, deity: 3, being: 3, deity_being: 3, god: 3, moon: 4, moon_phase: 4, day: 5, weekday: 5, color: 6, colour: 6 };
+function orderedCorrKeys(byKey) {
+  return Object.keys(byKey).sort(function (a, b) {
+    var ra = GLANCE_ORDER[a], rb = GLANCE_ORDER[b];
+    if (ra != null && rb != null) return ra - rb;
+    if (ra != null) return -1;
+    if (rb != null) return 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+function monogramInitials(name) {
+  var words = String(name || "").split(/\s+/).filter(function (w) {
+    return /^[A-Za-z\u00C0-\u024F]/.test(w) && w.charAt(0) !== "(";
+  });
+  var out = "";
+  for (var i = 0; i < words.length && out.length < 2; i++) out += words[i].charAt(0).toUpperCase();
+  return out || "?";
+}
+
 /* ---------- views: entry ---------- */
-function viewEntry(id) {
+function viewEntry(id, params, opts) {
+  opts = opts || {};
   var root = el("div");
   root.appendChild(skeletonEntry());
   setView(root, "Entry");
   api("/api/entries/" + escId(id)).then(function (raw) {
-    renderEntry(root, normEntry(raw));
+    renderEntry(root, normEntry(raw), params, opts.restoreY != null ? opts.restoreY : null);
   }).catch(function (err) { root.innerHTML = ""; root.appendChild(errorBox("This entry could not be loaded", err, "#/entry/" + escId(id))); });
-  /* Mark as read for the Continue reading rail. Best effort only. */
-  fetch("/api/me/read", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ entry_id: id }) }).catch(function () {});
+  /* Mark as read for the Continue reading rail. Best effort only.
+     E10: the read-state POST fires once per fresh entry open, never
+     on a scroll restore. */
+  if (opts.restoreY == null) {
+    fetch("/api/me/read", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ entry_id: id }) }).catch(function () {});
+  }
 }
 
-function renderEntry(root, e) {
+function renderEntry(root, e, params, restoreY) {
   root.innerHTML = "";
-  /* Breadcrumb */
+  params = params || new URLSearchParams();
+  var nameToId = edgeNameMap(e);
+  /* T-2 (tap-focus scroll): navigation rows on this page take
+     pointerdown preventDefault so the first tap acts instead of
+     scrolling the row into focus; the click still fires and keyboard
+     focus is unaffected. In-place controls (glance chips, toggles,
+     sheet controls) are deliberately not marked. */
+  root.addEventListener("pointerdown", function (ev) {
+    var t = ev.target.closest ? ev.target.closest("[data-nav-row]") : null;
+    if (t) ev.preventDefault();
+  });
+
+  /* Step 1: Breadcrumb, plus a context chip when arrival was not the
+     canonical volume path (e.g. #/entry/<id>?via=intention:Protection). */
   var bc = el("nav", "breadcrumb"); bc.setAttribute("aria-label", "Breadcrumb");
-  var home = el("a", null, "Home"); home.href = "#/"; bc.appendChild(home);
+  var home = el("a", null, "Home"); home.href = "#/"; home.setAttribute("data-nav-row", ""); bc.appendChild(home);
   bc.appendChild(document.createTextNode(" \u203A "));
   if (e.volume_number != null) {
     var va = el("a", null, "Volume " + e.volume_number + (e.volume_title ? ": " + e.volume_title : ""));
-    va.href = "#/volume/" + e.volume_number; bc.appendChild(va);
+    va.href = "#/volume/" + e.volume_number; va.setAttribute("data-nav-row", ""); bc.appendChild(va);
     bc.appendChild(document.createTextNode(" \u203A "));
   }
   if (e.category) { bc.appendChild(document.createTextNode(e.category + " \u203A ")); }
   bc.appendChild(document.createTextNode(e.name));
+  var via = params.get("via") || "";
+  var viaMatch = via.match(/^(intention|material|collection):(.+)$/);
+  if (viaMatch) {
+    var viaLabel = viaMatch[1] === "intention" ? "Intention" : viaMatch[1] === "material" ? "Material" : "Collection";
+    bc.appendChild(document.createTextNode(" "));
+    bc.appendChild(el("span", "tag context-chip", "Also via " + viaLabel + ": " + viaMatch[2]));
+  }
   root.appendChild(bc);
 
   /* Session trail: record this visit, then show the path so far. */
@@ -625,22 +1034,105 @@ function renderEntry(root, e) {
   var pathStrip = trailStrip();
   if (pathStrip) root.appendChild(pathStrip);
 
-  /* Title block */
+  /* Step 2: Title block. H1; aliases; Latin; pronunciation; pills.
+     The payload carries no entry "type" field, so the pill row is
+     volume, build status, and tradition when present. */
   var head = el("header", "entry-head");
   head.appendChild(el("h1", null, e.name));
-  if (e.latin_name || e.aliases.length || e.pronunciation) {
-    var al = el("p", "aliases");
-    if (e.latin_name) { var s = el("span", "latin", e.latin_name); al.appendChild(s); }
-    if (e.aliases.length) { if (e.latin_name) al.appendChild(document.createTextNode(" \u00B7 ")); al.appendChild(document.createTextNode("Also called: " + e.aliases.join(", "))); }
-    head.appendChild(al);
-    if (e.pronunciation) head.appendChild(el("p", "pronunciation", "Say: " + e.pronunciation));
+  if (e.aliases.length) head.appendChild(el("p", "aliases", "Also called: " + e.aliases.join(", ")));
+  if (e.latin_name) head.appendChild(el("p", "aliases")).appendChild(el("span", "latin", e.latin_name));
+  if (e.pronunciation) head.appendChild(el("p", "pronunciation", "Say: " + e.pronunciation));
+  var pills = el("div", "pill-row");
+  if (e.volume_number != null) {
+    var volPill = el("span", "pill", "Volume " + e.volume_number);
+    pills.appendChild(volPill);
+    if (e.volume_title) volPill.textContent = "Volume " + e.volume_number + " \u00B7 " + e.volume_title;
+    else getVolumes().then(function (vols) {
+      var v = vols.filter(function (x) { return String(x.number) === String(e.volume_number); })[0];
+      if (v && v.title) volPill.textContent = "Volume " + e.volume_number + " \u00B7 " + v.title;
+    });
   }
-  var meta = el("div", "meta-row");
-  if (e.tradition) meta.appendChild(el("span", null, "Tradition: " + e.tradition));
-  if (e.evidence_grade) meta.appendChild(el("span", null, "Evidence: " + e.evidence_grade));
-  if (e.closed_practice) meta.appendChild(el("span", null, "Closed practice: handle with respect, read before doing"));
-  if (meta.children.length) head.appendChild(meta);
+  if (e.status === "built") pills.appendChild(el("span", "pill pill-built", "Full entry"));
+  else if (e.status === "catalog") pills.appendChild(el("span", "pill pill-catalog", "Catalog entry"));
+  if (e.tradition) pills.appendChild(el("span", "pill", "Tradition: " + e.tradition));
+  if (pills.children.length) head.appendChild(pills);
   root.appendChild(head);
+
+  /* Step 3: Lead image, or a monogram plate in the same 4:3 box when
+     the entry has no image, so the layout never jumps. One tap on any
+     image opens the full-width viewer (E6). */
+  var images = asArray(e.images);
+  var viewerImages = [];
+  images.forEach(function (im) {
+    var key = im.url || im.r2_key || im.key || im.src || "";
+    var src = key ? (String(key).indexOf("http") === 0 || String(key).charAt(0) === "/" ? key : "/api/img/" + key) : "";
+    if (src) viewerImages.push({ src: src, alt: im.alt || "", caption: im.caption || "" });
+  });
+  function tappableImage(fig, idx) {
+    fig.classList.add("img-open");
+    fig.setAttribute("role", "button");
+    fig.setAttribute("tabindex", "0");
+    fig.setAttribute("aria-label", "Open image viewer");
+    fig.addEventListener("click", function () { openImageViewer(viewerImages, idx, fig); });
+    fig.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openImageViewer(viewerImages, idx, fig); }
+    });
+  }
+  if (viewerImages.length) {
+    var fig0 = el("figure", "lead-image");
+    var img0 = el("img"); img0.src = viewerImages[0].src; img0.alt = viewerImages[0].alt; img0.loading = "lazy";
+    fig0.appendChild(img0);
+    if (viewerImages[0].caption) fig0.appendChild(el("figcaption", null, viewerImages[0].caption));
+    tappableImage(fig0, 0);
+    root.appendChild(fig0);
+  } else {
+    var plate = el("div", "monogram-plate");
+    plate.setAttribute("aria-hidden", "true");
+    plate.appendChild(el("span", "monogram-initials", monogramInitials(e.name)));
+    root.appendChild(plate);
+  }
+
+  /* Step 4: Safety strip, directly under the title block and image,
+     before the summary. Never tabbed or accordion-folded. The Safety
+     and Evidence badges are two separate badges, never merged. */
+  var safety = safetyInfo(e);
+  if (safety) {
+    var strip = el("section", "safety-strip " + (safety.danger ? "safety-danger" : "safety-caution"));
+    strip.setAttribute("aria-label", "Safety");
+    strip.appendChild(el("h2", null, safety.danger ? "Safety warning" : "Safety notes"));
+    var badgeRow = el("div", "badge-row");
+    if (e.safety_level && e.safety_level !== "none") badgeRow.appendChild(el("span", "badge badge-safety", "Safety: " + e.safety_level));
+    else if (safety.parts.length) badgeRow.appendChild(el("span", "badge badge-safety", "Safety: " + safety.level));
+    if (e.evidence_grade) badgeRow.appendChild(el("span", "badge badge-evidence", "Evidence: " + e.evidence_grade));
+    if (badgeRow.children.length) strip.appendChild(badgeRow);
+    if (safety.parts.length) {
+      var sul = el("ul", "safety-list");
+      safety.parts.forEach(function (p) {
+        var li = el("li");
+        li.appendChild(el("strong", null, p.label + ": "));
+        if (p.key === "lookalikes") {
+          var names = Array.isArray(p.value) ? p.value : String(p.value).split(/;\s*/);
+          names.forEach(function (nm, i) {
+            if (i) li.appendChild(document.createTextNode(", "));
+            var la = el("a", null, String(nm));
+            var directId = nameToId[String(nm).toLowerCase()];
+            la.href = directId ? "#/entry/" + escId(directId) : "#/search?q=" + encodeURIComponent(String(nm));
+            li.appendChild(la);
+          });
+        } else if (Array.isArray(p.value)) {
+          li.appendChild(document.createTextNode(p.value.join(", ")));
+        } else {
+          li.appendChild(document.createTextNode(String(p.value)));
+        }
+        sul.appendChild(li);
+      });
+      strip.appendChild(sul);
+    } else if (!safety.closed) {
+      strip.appendChild(el("p", null, "This entry carries a " + safety.level + " safety level. Read the full entry before use."));
+    }
+    if (safety.closed) strip.appendChild(el("p", "closed-note", "This entry documents a closed practice. It is included for study and context."));
+    root.appendChild(strip);
+  }
 
   /* Context line for entries with no summary yet: where this page sits. */
   if (!e.summary && e.volume_number != null) {
@@ -658,12 +1150,12 @@ function renderEntry(root, e) {
     }
   }
 
-  /* Build state, in plain words. Built entries need no card. */
+  /* Build state, in plain words. For catalog entries this honest panel
+     replaces the summary, description, and uses (steps 5, 9, 10). */
   if (e.status === "catalog") {
     var statusCard = el("section", "status-card");
-    statusCard.setAttribute("aria-label", "Catalog record");
-    statusCard.appendChild(el("h2", null, "Catalog record"));
-    statusCard.appendChild(el("p", null, "This entry is in the catalog. Its full text, sources and connections are in preparation. Your notes, favorites, and journal links on this page already work."));
+    statusCard.setAttribute("aria-label", "Catalog entry");
+    statusCard.appendChild(el("p", null, "Catalog entry: full text in preparation."));
     root.appendChild(statusCard);
   } else if (e.status === "duplicate") {
     var dupCard = el("section", "status-card");
@@ -691,100 +1183,175 @@ function renderEntry(root, e) {
     root.appendChild(dupCard);
   }
 
-  /* Safety strip: directly under the title, before the description. */
-  var safety = safetyInfo(e);
-  if (safety) {
-    var strip = el("section", "safety-strip safety-" + safety.level);
-    strip.setAttribute("aria-label", "Safety");
-    strip.appendChild(el("h2", null, safety.level === "toxic" || safety.level === "restricted" ? "Safety warning" : "Safety notes"));
-    if (safety.parts.length) {
-      var ul = el("ul");
-      safety.parts.forEach(function (p) { ul.appendChild(el("li", null, p.label + ": " + p.value)); });
-      strip.appendChild(ul);
-    } else {
-      strip.appendChild(el("p", null, "This entry carries a " + safety.level + " safety level. Read the full entry before use."));
-    }
-    root.appendChild(strip);
+  /* Step 5: Summary lead, 19px. Catalog entries keep the shipped
+     behavior: the honest panel above, plus the summary when the data
+     carries one (never invented). */
+  var pairs = corrPairs(e);
+  var sources = asArray(e.sources);
+  var claims = asArray(e.claims);
+  var totalEdges = e.edges_out.length + e.edges_in.length;
+  if (e.summary) {
+    var lead = el("p", "lead-summary", e.summary);
+    lead.id = "entry-summary";
+    root.appendChild(lead);
   }
 
-  /* Summary */
-  if (e.summary) root.appendChild(el("p", "lead-summary", e.summary));
+  /* Steps 6 onward sit in a layout wrapper: at 860px and up the glance
+     panel becomes a sticky right rail while the main column flows on.
+     DOM order is unchanged (glance first) for screen readers. */
+  var layout = el("div", "entry-layout");
+  root.appendChild(layout);
 
-  /* At a glance correspondences */
-  var pairs = corrPairs(e);
+  /* Step 6: At a glance. Enhanced-finish framed panel, definition
+     list (label above value on phone), values as link chips. Group
+     order per E3: Intention, Element, Planet, Deity/Being, Moon, Day,
+     Color, then the rest alphabetically. A type with 4 or more values
+     collapses past 3 behind an inline "+N" chip that expands in place. */
   if (pairs.length) {
-    var glance = el("section", "glance"); glance.setAttribute("aria-label", "At a glance");
+    var glance = el("section", "glance framed"); glance.setAttribute("aria-label", "At a glance");
     glance.appendChild(el("h2", null, "At a glance"));
     var dl = el("dl");
     var byKey = {};
     pairs.forEach(function (p) { (byKey[p.key] = byKey[p.key] || []).push(p); });
-    Object.keys(byKey).forEach(function (k) {
+    orderedCorrKeys(byKey).forEach(function (k) {
       dl.appendChild(el("dt", null, titleCase(k)));
       var dd = el("dd");
-      byKey[k].forEach(function (p, i) { if (i) dd.appendChild(document.createTextNode(", ")); var l = corrLink(p); l.className = ""; dd.appendChild(l); });
+      var vals = byKey[k];
+      var extraNodes = [];
+      vals.forEach(function (p, vi) {
+        var nodes = corrValueNodes(p, nameToId, true);
+        if (vi >= 3) { nodes.forEach(function (n) { n.style.display = "none"; }); extraNodes = extraNodes.concat(nodes); }
+        nodes.forEach(function (n) { dd.appendChild(n); dd.appendChild(document.createTextNode(" ")); });
+      });
+      if (vals.length >= 4) {
+        var moreChip = el("button", "tag corr-chip more-chip", "+" + (vals.length - 3) + " more");
+        moreChip.type = "button";
+        moreChip.setAttribute("aria-expanded", "false");
+        moreChip.addEventListener("click", function () {
+          extraNodes.forEach(function (n) { n.style.display = ""; });
+          moreChip.remove();
+        });
+        dd.appendChild(moreChip);
+      }
       dl.appendChild(dd);
     });
-    glance.appendChild(dl); root.appendChild(glance);
+    glance.appendChild(dl);
+    layout.appendChild(glance);
   }
+  var main = el("div", "entry-main");
+  layout.appendChild(main);
 
-  /* Lead image, then the rest */
-  var images = asArray(e.images);
-  images.forEach(function (im, idx) {
-    var key = im.r2_key || im.key || im.src || "";
-    var src = key ? (String(key).indexOf("http") === 0 || String(key).charAt(0) === "/" ? key : "/api/img/" + key) : "";
-    if (!src) return;
-    var fig = el("figure", idx === 0 ? "lead-image" : "thumb");
-    var img = el("img"); img.src = src; img.alt = im.alt || ""; img.loading = "lazy";
-    fig.appendChild(img);
-    if (im.caption) fig.appendChild(el("figcaption", null, im.caption));
-    if (idx === 0) root.appendChild(fig);
-    else {
-      var wrap = root.querySelector(".thumbs");
-      if (!wrap) { wrap = el("div", "thumbs"); root.appendChild(wrap); }
-      wrap.appendChild(fig);
+  /* Step 7: In-page contents chips (E2). They are buttons, not
+     fragment links: the hash router owns location.hash, so a "#section"
+     href would be read as a route. The row starts hidden and is only
+     revealed after render if the entry measures taller than three
+     viewports (see the end of renderEntry); it then sticks under the
+     top bar with scrollspy highlighting. */
+  var sectionsObj = e.sections || {};
+  var familyKeyCount = 0;
+  Object.keys(sectionsObj).forEach(function (k) {
+    if (k !== "lore" && k !== "history" && k !== "procedure" && sectionHasContent(sectionsObj[k])) familyKeyCount++;
+  });
+  var hasDetails = familyKeyCount > 0 || !!e.description || sectionHasContent(sectionsObj.lore) || sectionHasContent(sectionsObj.history) || !!e.uses || sectionHasContent(sectionsObj.procedure);
+  var chipNav = null;
+  var chipTargets = [];
+  {
+    var nav = el("nav", "contents-chips");
+    nav.setAttribute("aria-label", "On this page");
+    nav.hidden = true;
+    function contentsChip(label, targetId) {
+      var b = el("button", "tag chip-btn", label); b.type = "button";
+      b.setAttribute("data-target", targetId);
+      b.addEventListener("click", function () {
+        var t = document.getElementById(targetId);
+        if (!t) return;
+        var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        t.scrollIntoView({ block: "start", behavior: reduce ? "auto" : "smooth" });
+      });
+      nav.appendChild(b);
+      chipTargets.push({ btn: b, id: targetId });
     }
-  });
-
-  /* Description, then Uses */
-  var prose = el("div", "prose"); root.appendChild(prose);
-  function proseSection(title, body) {
-    if (!body) return;
-    prose.appendChild(el("h2", null, title));
-    String(body).split(/\n{2,}/).forEach(function (para) { if (para.trim()) prose.appendChild(el("p", null, para.trim())); });
+    if (e.summary) contentsChip("Summary", "entry-summary");
+    if (hasDetails) contentsChip("Details", "entry-details");
+    if (pairs.length) contentsChip("Correspondences", "entry-correspondences");
+    if (totalEdges) contentsChip("Connections", "entry-connections");
+    if (sources.length || claims.length) contentsChip("Sources", "entry-sources");
+    if (chipTargets.length >= 2) { chipNav = nav; main.appendChild(chipNav); }
   }
-  proseSection("Description", e.description);
-  var knownSections = { identification: "Identification", lore: "Lore and history", history: "History", procedure: "How it is done", preparation: "Preparation", care: "Care and keeping", cultivation: "Cultivation" };
-  Object.keys(e.sections || {}).forEach(function (k) {
-    if (k === "procedure" && e.uses) return;
-    proseSection(knownSections[k] || titleCase(k), e.sections[k]);
-  });
-  proseSection("Uses and workings", e.uses);
-  if (e.sections && e.sections.procedure) proseSection("How it is done", e.sections.procedure);
 
-  /* Full correspondences table */
+  /* Steps 8 to 10: family fields, then Description / Lore & history,
+     then Uses & workings (materials arrive as chips inside step 8). */
+  if (hasDetails) {
+    var detailsWrap = el("div");
+    detailsWrap.id = "entry-details";
+    renderFamilySections(detailsWrap, e, nameToId);
+    var prose = el("div", "prose");
+    function proseSection(title, body) {
+      if (!sectionHasContent(body)) return;
+      prose.appendChild(el("h2", null, title));
+      String(body).split(/\n{2,}/).forEach(function (para) { if (para.trim()) prose.appendChild(el("p", null, para.trim())); });
+    }
+    proseSection("Description", e.description);
+    proseSection("Lore and history", sectionsObj.lore);
+    proseSection("History", sectionsObj.history);
+    proseSection("Uses and workings", e.uses);
+    if (sectionHasContent(sectionsObj.procedure)) proseSection("How it is done", sectionsObj.procedure);
+    if (prose.children.length) detailsWrap.appendChild(prose);
+    if (detailsWrap.children.length) main.appendChild(detailsWrap);
+  }
+
+  /* Step 14 (placement): further images sit with the details, never in
+     a gallery at the foot of the page. They open the same viewer. */
+  if (viewerImages.length > 1) {
+    var thumbs = el("div", "thumbs");
+    viewerImages.slice(1).forEach(function (im, i) {
+      var fig = el("figure", "thumb");
+      var img = el("img"); img.src = im.src; img.alt = im.alt; img.loading = "lazy";
+      fig.appendChild(img);
+      if (im.caption) fig.appendChild(el("figcaption", null, im.caption));
+      tappableImage(fig, i + 1);
+      thumbs.appendChild(fig);
+    });
+    if (thumbs.children.length) main.appendChild(thumbs);
+  }
+
+  /* Step 11: Full correspondences table. Stacks into labelled rows at
+     phone widths (see styles.css), never a horizontal scroll. */
   if (pairs.length) {
-    var sec = el("section"); sec.appendChild(el("h2", null, "Correspondences"));
+    main.appendChild(el("hr", "divider"));
+    var sec = el("section"); sec.id = "entry-correspondences";
+    sec.appendChild(el("h2", null, "Correspondences"));
     var table = el("table", "corr");
     var cap = el("caption", null, "Correspondences for " + e.name); table.appendChild(cap);
     var tbody = el("tbody");
     var byKey2 = {};
     pairs.forEach(function (p) { (byKey2[p.key] = byKey2[p.key] || []).push(p); });
-    Object.keys(byKey2).forEach(function (k) {
+    orderedCorrKeys(byKey2).forEach(function (k) {
       var tr = el("tr"); tr.appendChild(el("th", null, titleCase(k)));
       var td = el("td");
-      byKey2[k].forEach(function (p, i) { if (i) td.appendChild(document.createTextNode(", ")); var l = corrLink(p); l.className = ""; td.appendChild(l); });
+      byKey2[k].forEach(function (p, i) {
+        if (i) td.appendChild(document.createTextNode(", "));
+        corrValueNodes(p, nameToId, false).forEach(function (n) { if (n.tagName === "A") n.className = ""; td.appendChild(n); });
+      });
       tr.appendChild(td); tbody.appendChild(tr);
     });
-    table.appendChild(tbody); sec.appendChild(table); root.appendChild(sec);
+    table.appendChild(tbody); sec.appendChild(table); main.appendChild(sec);
   }
 
-  /* Connections, grouped, with context, backlinks included */
+  /* Step 12: Connections, grouped in the spec's fixed order (Ruled by,
+     Corresponds to, Used in, Ingredient of, Pairs with, Governed by,
+     backlinks last), each with its context. Duplicate-status entries
+     are never rendered in reader UI. A qualifier marks a contested
+     correspondence: it is shown with the varies-by-tradition marker,
+     never silently merged. */
+  if (pairs.length || totalEdges) main.appendChild(el("hr", "divider"));
   var connSec = el("section", "connections");
+  connSec.id = "entry-connections";
   connSec.appendChild(el("h2", null, "Connections"));
-  var totalConn = e.edges_out.length + e.edges_in.length;
-  if (totalConn > 0) {
+  if (totalEdges > 0) {
     var atlasLink = el("a", "btn btn-small", "Open the local map for this entry");
     atlasLink.href = "#/atlas/" + escId(e.id);
+    atlasLink.setAttribute("data-nav-row", "");
     connSec.appendChild(atlasLink);
   }
   var connGroups = {};
@@ -793,11 +1360,36 @@ function renderEntry(root, e) {
     if (!connGroups[k]) connGroups[k] = { type: type, dir: dir, items: [] };
     return connGroups[k];
   }
-  e.edges_out.forEach(function (x) { connGroupFor(x.type, "out").items.push(x); });
-  e.edges_in.forEach(function (x) { connGroupFor(x.type, "in").items.push(x); });
-  var connList = Object.keys(connGroups).map(function (k) { return connGroups[k]; });
-  if (!connList.length) connSec.appendChild(el("p", "empty-note", "No connections recorded for this entry yet."));
+  e.edges_out.forEach(function (x) { if (x.status !== "duplicate") connGroupFor(x.type, "out").items.push(x); });
+  e.edges_in.forEach(function (x) { if (x.status !== "duplicate") connGroupFor(x.type, "in").items.push(x); });
+  var connList = Object.keys(connGroups).map(function (k) { return connGroups[k]; })
+    .filter(function (g) { return g.items.length; });
+  function connRank(g) {
+    if (g.type === "governs" && g.dir === "in") return 0;   /* Ruled by */
+    if (g.type === "corresponds_to") return 1;
+    if (g.type === "used_in") return 2;
+    if (g.type === "ingredient_of") return 3;
+    if (g.type === "pairs_with") return 4;
+    if (g.type === "serves_intention") return 5;
+    if (g.type === "timed_by") return 6;
+    if (g.type === "part_of") return 7;
+    if (g.type === "governs") return 8;                      /* Governs */
+    if (g.type === "see_also") return 9;
+    return 10;
+  }
+  if (!connList.length) {
+    /* G6: one honest line plus one next action. */
+    connSec.appendChild(el("p", "empty-note", "No connections recorded for this entry yet."));
+    if (e.volume_number != null) {
+      var browseBtn = el("a", "btn btn-small", "Browse Volume " + e.volume_number);
+      browseBtn.href = "#/volume/" + e.volume_number;
+      browseBtn.setAttribute("data-nav-row", "");
+      connSec.appendChild(browseBtn);
+    }
+  }
   connList.sort(function (a, b) {
+    var d = connRank(a) - connRank(b);
+    if (d) return d;
     if (a.type !== b.type) return a.type < b.type ? -1 : 1;
     if (a.dir === b.dir) return 0;
     return a.dir === "out" ? -1 : 1;
@@ -807,22 +1399,50 @@ function renderEntry(root, e) {
     var heading = edgeVerb(grp.type, grp.dir) + (grp.dir === "in" ? " (links here)" : "");
     g.appendChild(el("h3", null, heading));
     var ul = el("ul");
+    /* G1 collapse law: 6 or fewer rows always expanded, no toggle;
+       7 or more show the first 6 with "Show all N" (N = group total).
+       G5: the expanded state is remembered per entry and group for
+       the session. */
+    var memKey = e.id + "|" + grp.type + "|" + grp.dir;
+    var expanded = !!connExpandMemory[memKey];
     grp.items.forEach(function (item, idx) {
-      var li = el("li");
-      if (idx >= 6) li.hidden = true;
-      li.appendChild(entryLinkBtn(item));
-      if (item.qualifier) li.appendChild(el("span", "claim-note", " " + item.qualifier));
-      if (item.context) li.appendChild(el("p", "conn-context", item.context));
+      var li = el("li", "conn-row");
+      if (idx >= 6 && !expanded) li.hidden = true;
+      /* G4 one-tap law: the row's name link OPENS the entry; only the
+         dedicated Preview button previews. */
+      var nameLink = el("a", "entry-link", item.name);
+      nameLink.href = "#/entry/" + escId(item.id);
+      nameLink.setAttribute("data-nav-row", "");
+      li.appendChild(nameLink);
+      if (item.status === "catalog") li.appendChild(el("span", "pill pill-catalog pill-small", "Catalog entry"));
+      var sb = safetyBadge(item.safety_level);
+      if (sb) li.appendChild(el("span", "safety-icon", sb));
+      if (item.qualifier) {
+        li.appendChild(el("span", "claim-note", item.qualifier));
+        li.appendChild(el("span", "varies-marker", "Varies by tradition"));
+      }
+      var pv = el("button", "btn btn-small conn-preview", "Preview");
+      pv.type = "button";
+      pv.addEventListener("click", function () { openPreview(item.id, pv); });
+      li.appendChild(pv);
+      if (item.summary) li.appendChild(el("p", "conn-context", item.summary));
+      if (item.context) {
+        /* E4: Mentioned-in (incoming) context truncates at 140
+           characters in the list; the full text lives in the preview. */
+        var ctx = item.context;
+        if (grp.dir === "in" && ctx.length > 140) ctx = ctx.slice(0, 140).replace(/\s+$/, "") + "\u2026";
+        li.appendChild(el("p", "conn-context", ctx));
+      }
       ul.appendChild(li);
     });
     g.appendChild(ul);
     if (grp.items.length > 6) {
-      var moreBtn = el("button", "btn btn-small", "Show all " + grp.items.length);
+      var moreBtn = el("button", "btn btn-small", expanded ? "Show fewer" : "Show all " + grp.items.length);
       moreBtn.type = "button";
-      moreBtn.setAttribute("aria-expanded", "false");
-      var expanded = false;
+      moreBtn.setAttribute("aria-expanded", String(expanded));
       moreBtn.addEventListener("click", function () {
         expanded = !expanded;
+        connExpandMemory[memKey] = expanded;
         ul.querySelectorAll("li").forEach(function (li, i) { li.hidden = !expanded && i >= 6; });
         moreBtn.textContent = expanded ? "Show fewer" : "Show all " + grp.items.length;
         moreBtn.setAttribute("aria-expanded", String(expanded));
@@ -831,59 +1451,150 @@ function renderEntry(root, e) {
     }
     connSec.appendChild(g);
   });
-  root.appendChild(connSec);
+  main.appendChild(connSec);
 
-  /* Sources and claims */
-  var sources = asArray(e.sources);
-  var claims = asArray(e.claims);
+  /* Step 13: Claims & Sources. Sources are a numbered list; each
+     claim carries its own evidence-grade chip when the data grades it.
+     When no claim carries a grade, the entry-level Evidence badge sits
+     in the section header instead. */
   if (sources.length || claims.length) {
-    var sec2 = el("section", "sources"); sec2.appendChild(el("h2", null, "Sources"));
+    var sec2 = el("section", "sources");
+    sec2.id = "entry-sources";
+    var srcHead = el("div", "section-head");
+    srcHead.appendChild(el("h2", null, "Sources"));
+    var anyClaimGrade = claims.some(function (c) { return !!c.evidence_grade; });
+    if (e.evidence_grade && !anyClaimGrade) srcHead.appendChild(el("span", "badge badge-evidence", "Evidence: " + e.evidence_grade));
+    sec2.appendChild(srcHead);
     if (sources.length) {
-      var ul2 = el("ul");
-      sources.forEach(function (s) {
+      var ol2 = el("ol", "source-list");
+      sources.forEach(function (s, si) {
         var li = el("li");
+        if (si >= 5) li.hidden = true;
         var text = s.citation || [s.author, s.title].filter(Boolean).join(", ") || s.id || "Source";
         if (s.url) { var a = el("a", null, text); a.href = s.url; a.rel = "noopener"; li.appendChild(a); }
         else li.appendChild(document.createTextNode(text));
         if (s.notes) li.appendChild(el("span", "claim-note", " " + s.notes));
-        ul2.appendChild(li);
+        ol2.appendChild(li);
       });
-      sec2.appendChild(ul2);
+      sec2.appendChild(ol2);
+      /* E5: more than 5 sources collapse behind "Show all N sources". */
+      if (sources.length > 5) {
+        var srcBtn = el("button", "btn btn-small", "Show all " + sources.length + " sources");
+        srcBtn.type = "button";
+        srcBtn.setAttribute("aria-expanded", "false");
+        var srcExpanded = false;
+        srcBtn.addEventListener("click", function () {
+          srcExpanded = !srcExpanded;
+          ol2.querySelectorAll("li").forEach(function (li, i) { li.hidden = !srcExpanded && i >= 5; });
+          srcBtn.textContent = srcExpanded ? "Show fewer" : "Show all " + sources.length + " sources";
+          srcBtn.setAttribute("aria-expanded", String(srcExpanded));
+        });
+        sec2.appendChild(srcBtn);
+      }
     }
     if (claims.length) {
       var det = el("details"); det.appendChild(el("summary", null, "Claims checked for this entry (" + claims.length + ")"));
       var ul3 = el("ul");
       claims.forEach(function (c) {
-        var li = el("li", null, c.claim_text || c.text || "");
-        if (c.evidence_grade) li.appendChild(el("span", "claim-note", " Grade: " + c.evidence_grade + (c.validated ? ", validated" : "")));
+        var li = el("li");
+        li.appendChild(document.createTextNode(c.claim_text || c.text || ""));
+        if (c.evidence_grade) li.appendChild(el("span", "grade-chip", "Evidence: " + c.evidence_grade));
+        if (c.validated) li.appendChild(el("span", "grade-chip grade-ok", "Validated"));
         ul3.appendChild(li);
       });
       det.appendChild(ul3); sec2.appendChild(det);
     }
-    root.appendChild(sec2);
+    main.appendChild(sec2);
   }
 
-  root.appendChild(buildMyLayer(e));
+  /* Step 15: Prev / Next, as cards at the foot of the sourced content,
+     before My Layer. Labels per E7: "Previous in Volume II" with the
+     entry's volume as a roman numeral; arrival via a collection reads
+     "Previous in this collection". A missing side renders NOTHING (no
+     placeholder card). Order still follows the volume; collection
+     ORDER arrives with the Phase 5/6 collections work and is not
+     faked here, only the label follows the arrival context. */
+  var inCollection = viaMatch && viaMatch[1] === "collection";
+  var prevLabel = inCollection ? "Previous in this collection" : "Previous in Volume " + toRoman(e.volume_number);
+  var nextLabel = inCollection ? "Next in this collection" : "Next in Volume " + toRoman(e.volume_number);
+  var pn = el("nav", "prev-next"); pn.setAttribute("aria-label", inCollection ? "Previous and next in this collection" : "Previous and next in this volume");
+  if (e.prev) { var pa = el("a"); pa.href = "#/entry/" + escId(e.prev.id || e.prev); pa.setAttribute("data-nav-row", ""); pa.appendChild(el("span", "pn-label", prevLabel)); pa.appendChild(el("span", "pn-name", e.prev.name || "Previous entry")); pn.appendChild(pa); }
+  if (e.next) { var na = el("a"); na.href = "#/entry/" + escId(e.next.id || e.next); na.setAttribute("data-nav-row", ""); na.appendChild(el("span", "pn-label", nextLabel)); na.appendChild(el("span", "pn-name", e.next.name || "Next entry")); pn.appendChild(na); }
+  if (pn.children.length) main.appendChild(pn);
 
-  /* Prev and next in volume */
-  var pn = el("nav", "prev-next"); pn.setAttribute("aria-label", "Previous and next in this volume");
-  if (e.prev) { var pa = el("a"); pa.href = "#/entry/" + escId(e.prev.id || e.prev); pa.appendChild(el("span", "pn-label", "Previous in volume")); pa.appendChild(document.createTextNode(e.prev.name || "Previous entry")); pn.appendChild(pa); }
-  if (e.next) { var na = el("a"); na.href = "#/entry/" + escId(e.next.id || e.next); na.appendChild(el("span", "pn-label", "Next in volume")); na.appendChild(document.createTextNode(e.next.name || "Next entry")); pn.appendChild(na); }
-  if (pn.children.length) root.appendChild(pn);
+  /* Step 16: My Layer. */
+  root.appendChild(buildMyLayer(e));
   document.title = e.name + " | The Ultimate Book of Shadows";
+
+  requestAnimationFrame(function () {
+    /* E2: reveal the contents chips only when the rendered entry is
+       taller than three viewports; scrollspy marks the in-view one. */
+    if (chipNav && root.offsetHeight > window.innerHeight * 3) {
+      chipNav.hidden = false;
+      if ("IntersectionObserver" in window) {
+        var spy = new IntersectionObserver(function (entries) {
+          entries.forEach(function (en) {
+            if (!en.isIntersecting) return;
+            chipTargets.forEach(function (ct) {
+              var on = ct.id === en.target.id;
+              ct.btn.classList.toggle("chip-active", on);
+              if (on) ct.btn.setAttribute("aria-current", "true");
+              else ct.btn.removeAttribute("aria-current");
+            });
+          });
+        }, { rootMargin: "-15% 0px -70% 0px" });
+        chipTargets.forEach(function (ct) { var t = document.getElementById(ct.id); if (t) spy.observe(t); });
+      }
+    }
+    /* E10: a return visit (browser Back, or back from this entry's own
+       atlas) restores the saved scroll position; fresh opens stay at
+       the top, where setView put them. */
+    if (restoreY != null) window.scrollTo(0, restoreY);
+  });
 }
 
 /* ---------- personal layer: entry panel ---------- */
+/* T-16a: note deletes are held for a 5 second undo window before the
+   request is sent. Navigating away flushes held deletes immediately
+   (route() calls flushPendingNoteDeletes). */
+var pendingNoteDeletes = {};
+function performNoteDelete(id) {
+  return api("/api/me/notes/" + id, { method: "DELETE" });
+}
+function flushPendingNoteDeletes() {
+  Object.keys(pendingNoteDeletes).forEach(function (id) {
+    var p = pendingNoteDeletes[id];
+    delete pendingNoteDeletes[id];
+    window.clearTimeout(p.timer);
+    performNoteDelete(id).catch(function () { /* view is gone; nothing to restore into */ });
+  });
+}
+
 function buildMyLayer(e) {
   var sec = el("section", "my-layer");
   sec.setAttribute("aria-label", "My layer for this entry");
-  sec.appendChild(el("p", "my-kicker", "My layer \u00B7 Private"));
-  sec.appendChild(el("p", "my-note", "Kept apart from the sourced entry above. Only you can see this."));
-  sec.appendChild(el("h2", null, "My notes on " + e.name));
+  var layerHead = el("div", "my-layer-head framed-personal");
+  layerHead.appendChild(el("p", "my-kicker", "My layer \u00B7 Private"));
+  layerHead.appendChild(el("p", "my-note", "Kept apart from the sourced entry above. Only you can see this."));
+  layerHead.appendChild(el("h2", null, "My notes on " + e.name));
+  sec.appendChild(layerHead);
+  /* T-13: write failures surface the server's own message verbatim in
+     this inline error area; the generic line is only a fallback when
+     the API returned no message. */
+  var errArea = el("p", "my-error");
+  errArea.setAttribute("role", "alert");
+  errArea.hidden = true;
+  sec.appendChild(errArea);
+  function showError(err, fallback) {
+    errArea.textContent = err && err.fromServer ? err.serverMessage : fallback;
+    errArea.hidden = false;
+  }
+  function clearError() { errArea.hidden = true; errArea.textContent = ""; }
+
   var my = e.my || {};
   var isFav = !!my.is_favorite;
   var actions = el("div", "my-actions");
-  var favBtn = el("button", "btn", isFav ? "Saved as a favorite" : "Save as a favorite");
+  var favBtn = el("button", "btn", isFav ? "Saved" : "Save as favorite");
   favBtn.type = "button"; favBtn.setAttribute("aria-pressed", String(isFav));
   favBtn.addEventListener("click", function () {
     var now = favBtn.getAttribute("aria-pressed") !== "true";
@@ -893,10 +1604,11 @@ function buildMyLayer(e) {
           return api("/api/me/favorites", { method: "DELETE", body: { entry_id: e.id } });
         });
     call.then(function () {
+      clearError();
       favBtn.setAttribute("aria-pressed", String(now));
-      favBtn.textContent = now ? "Saved as a favorite" : "Save as a favorite";
+      favBtn.textContent = now ? "Saved" : "Save as favorite";
       toast(now ? "Saved to your favorites." : "Removed from your favorites.");
-    }).catch(function () { toast("That change could not be saved. Check your connection and try again."); });
+    }).catch(function (err) { showError(err, "That change could not be saved. Check your connection and try again."); });
   });
   actions.appendChild(favBtn);
 
@@ -904,11 +1616,11 @@ function buildMyLayer(e) {
   var colBox = el("div"); colBox.hidden = true;
   colBtn.addEventListener("click", function () {
     colBox.hidden = !colBox.hidden;
-    if (!colBox.hidden && !colBox.children.length) loadCollectionPicker(colBox, e.id);
+    if (!colBox.hidden && !colBox.children.length) loadCollectionPicker(colBox, e.id, showError);
   });
   actions.appendChild(colBtn);
 
-  var didBtn = el("button", "btn btn-primary", "I did this"); didBtn.type = "button";
+  var didBtn = el("button", "btn btn-primary glow-action", "I did this"); didBtn.type = "button";
   didBtn.addEventListener("click", function () {
     apiSoft("/api/today").then(function (t) {
       var today = new Date().toISOString().slice(0, 10);
@@ -918,39 +1630,96 @@ function buildMyLayer(e) {
         moon_phase: (t && t.moon_phase) || "", moon_sign: (t && t.moon_sign) || "",
         materials: "", narrative: "", results: "", results_due: due, entry_ids: [e.id]
       }}).then(function (created) {
+        clearError();
         var jid = created && (created.id || (created.entry && created.entry.id) || (created.journal_entry && created.journal_entry.id));
-        toast("Added to your journal. Add your results later, when you know them.");
+        /* E8: one tap lands IN the new journal entry's editor. */
+        toast("Journal entry started");
         location.hash = jid ? "#/journal?edit=" + jid : "#/journal";
-      }).catch(function () { toast("The journal entry could not be created just now."); });
+      }).catch(function (err) { showError(err, "The journal entry could not be created just now."); });
     });
   });
   actions.appendChild(didBtn);
   sec.appendChild(actions);
   sec.appendChild(colBox);
 
+  /* E8: notes newest first. The list is kept locally so deletes and
+     undos render without a refetch. */
+  var notesZone = el("div");
   var notesWrap = el("div");
-  var notes = asArray(my.notes, ["notes"]);
-  function renderNotes(list) {
+  var notes = asArray(my.notes, ["notes"]).slice().sort(function (a, b) {
+    return String(b.created_at || b.updated_at || "") < String(a.created_at || a.updated_at || "") ? -1 : 1;
+  });
+  function renderNotes() {
     notesWrap.innerHTML = "";
-    if (!list.length) notesWrap.appendChild(el("p", "empty-note", "No notes yet. Your first note can be one line."));
-    list.forEach(function (n) {
+    if (!notes.length) notesWrap.appendChild(el("p", "empty-note", "No notes yet. Your first note can be one line."));
+    notes.forEach(function (n) {
       var item = el("div", "note-item");
-      item.appendChild(el("p", null, n.body || n.text || ""));
+      var bodyP = el("p", null, n.body || n.text || "");
+      item.appendChild(bodyP);
       var when = n.updated_at || n.created_at;
       if (when) item.appendChild(el("time", null, String(when).slice(0, 10)));
+      var row = el("div", "my-actions");
+      var editBtn = el("button", "btn btn-small", "Edit note"); editBtn.type = "button";
+      editBtn.addEventListener("click", function () {
+        /* E8: editing happens inline, in place. */
+        var ta = el("textarea");
+        ta.value = n.body || n.text || "";
+        ta.setAttribute("aria-label", "Edit note");
+        var saveBtn = el("button", "btn btn-small btn-primary", "Save"); saveBtn.type = "button";
+        var cancelBtn = el("button", "btn btn-small btn-quiet", "Cancel"); cancelBtn.type = "button";
+        var editRow = el("div", "my-actions");
+        editRow.appendChild(saveBtn); editRow.appendChild(cancelBtn);
+        item.innerHTML = "";
+        item.appendChild(ta);
+        item.appendChild(editRow);
+        ta.focus();
+        cancelBtn.addEventListener("click", renderNotes);
+        saveBtn.addEventListener("click", function () {
+          api("/api/me/notes/" + n.id, { method: "PUT", body: { body: ta.value } }).then(function () {
+            clearError();
+            n.body = ta.value;
+            toast("Note updated.");
+            renderNotes();
+          }).catch(function (err) { showError(err, "That note could not be saved."); });
+        });
+      });
+      row.appendChild(editBtn);
       var del = el("button", "btn btn-small btn-danger", "Delete note"); del.type = "button";
       del.addEventListener("click", function () {
-        api("/api/me/notes/" + (n.id), { method: "DELETE" }).then(function () {
-          toast("Note deleted.");
-          viewEntry(e.id);
-        }).catch(function () { toast("That note could not be deleted."); });
+        /* T-16a: instant removal in the UI, a 5 second Undo in the
+           toast, and the DELETE request is only sent when the window
+           lapses (or immediately if the user navigates away). */
+        var idx = notes.indexOf(n);
+        if (idx >= 0) notes.splice(idx, 1);
+        renderNotes();
+        var pending = { timer: null };
+        pendingNoteDeletes[n.id] = pending;
+        pending.timer = window.setTimeout(function () {
+          delete pendingNoteDeletes[n.id];
+          performNoteDelete(n.id).then(clearError).catch(function (err) {
+            notes.splice(Math.min(idx, notes.length), 0, n);
+            renderNotes();
+            showError(err, "That note could not be deleted.");
+          });
+        }, 5000);
+        toast("Note removed.", {
+          actionLabel: "Undo",
+          duration: 5000,
+          onAction: function () {
+            window.clearTimeout(pending.timer);
+            delete pendingNoteDeletes[n.id];
+            notes.splice(Math.min(idx, notes.length), 0, n);
+            renderNotes();
+          }
+        });
       });
-      item.appendChild(el("div", "my-actions")).appendChild(del);
+      row.appendChild(del);
+      item.appendChild(row);
       notesWrap.appendChild(item);
     });
   }
-  renderNotes(notes);
-  sec.appendChild(notesWrap);
+  renderNotes();
+  notesZone.appendChild(notesWrap);
 
   var form = el("form", "form-grid");
   var label = el("label", "field", "Add a note");
@@ -960,14 +1729,32 @@ function buildMyLayer(e) {
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
     api("/api/me/notes", { method: "POST", body: { entry_id: e.id, body: ta.value } }).then(function () {
+      clearError();
       toast("Note saved to your layer.");
       viewEntry(e.id);
-    }).catch(function () { toast("That note could not be saved."); });
+    }).catch(function (err) { showError(err, "That note could not be saved."); });
   });
-  sec.appendChild(form);
+  notesZone.appendChild(form);
+  sec.appendChild(notesZone);
+
+  /* E9: with no user activity on this entry (no notes, not a
+     favorite), My Layer rests collapsed to its action row; a "Write a
+     note" button opens the notes area. With activity, it starts
+     expanded. */
+  if (!isFav && !notes.length) {
+    notesZone.hidden = true;
+    var writeBtn = el("button", "btn", "Write a note");
+    writeBtn.type = "button";
+    writeBtn.addEventListener("click", function () {
+      notesZone.hidden = false;
+      writeBtn.remove();
+      ta.focus();
+    });
+    sec.appendChild(writeBtn);
+  }
   return sec;
 }
-function loadCollectionPicker(box, entryId) {
+function loadCollectionPicker(box, entryId, onError) {
   box.appendChild(el("p", "loading", "Loading your collections..."));
   api("/api/me/collections").then(function (data) {
     box.innerHTML = "";
@@ -978,7 +1765,10 @@ function loadCollectionPicker(box, entryId) {
       b.addEventListener("click", function () {
         api("/api/me/collections/" + c.id + "/items", { method: "POST", body: { entry_id: entryId } })
           .then(function () { toast("Added to " + (c.name || "your collection") + "."); })
-          .catch(function () { toast("That entry could not be added."); });
+          .catch(function (err) {
+            if (onError) onError(err, "That entry could not be added.");
+            else toast("That entry could not be added.");
+          });
       });
       box.appendChild(b); box.appendChild(document.createTextNode(" "));
     });
@@ -1471,7 +2261,7 @@ function viewFavorites() {
   api("/api/me/favorites").then(function (data) {
     var items = asArray(data, ["favorites", "entries", "results"]);
     list.innerHTML = "";
-    if (!items.length) { list.appendChild(el("li", "empty-note", "No favorites yet. Open any entry and choose Save as a favorite.")); return; }
+    if (!items.length) { list.appendChild(el("li", "empty-note", "No favorites yet. Open any entry and choose Save as favorite.")); return; }
     items.forEach(function (raw) {
       var e = normEntry(raw.entry || raw);
       var li = el("li");
@@ -1844,6 +2634,31 @@ function updateBottomNav(p) {
   });
 }
 
+/* ---------- scroll memory (G5 / E10) ----------
+   Scroll positions are remembered per route (query stripped) in
+   sessionStorage. Entry pages restore on a return visit: browser Back
+   (popstate) or coming back from that entry's own atlas. Fresh direct
+   opens always start at the top. */
+var lastHashSeen = "";
+var navWasPop = false;
+window.addEventListener("popstate", function () { navWasPop = true; });
+function scrollKeyFor(hash) { return String(hash || "").split("?")[0]; }
+function saveScrollFor(hash) {
+  if (!hash) return;
+  try {
+    var m = JSON.parse(sessionStorage.getItem("bos-scroll") || "{}");
+    m[scrollKeyFor(hash)] = window.scrollY;
+    sessionStorage.setItem("bos-scroll", JSON.stringify(m));
+  } catch (e) { /* memory is a nicety */ }
+}
+function savedScrollFor(hash) {
+  try {
+    var m = JSON.parse(sessionStorage.getItem("bos-scroll") || "{}");
+    var v = m[scrollKeyFor(hash)];
+    return typeof v === "number" ? v : null;
+  } catch (e) { return null; }
+}
+
 /* ---------- router ---------- */
 function parseHash() {
   var raw = location.hash.replace(/^#/, "") || "/";
@@ -1854,14 +2669,27 @@ function parseHash() {
   return { parts: parts, params: params };
 }
 function route() {
+  flushPendingNoteDeletes();
+  saveScrollFor(lastHashSeen);
+  var wasPop = navWasPop;
+  navWasPop = false;
   closePreview();
   var r = parseHash();
   var p = r.parts;
   updateBottomNav(p);
+  var thisHash = location.hash;
+  if (p[0] === "entry" && p[1]) {
+    var eid = p.slice(1).join("/");
+    var fromOwnAtlas = lastHashSeen.indexOf("#/atlas/") === 0
+      && decodeURIComponent(lastHashSeen.slice(8).split("?")[0]) === eid;
+    var restoreY = (wasPop || fromOwnAtlas) ? savedScrollFor("#/entry/" + eid) : null;
+    lastHashSeen = thisHash;
+    return viewEntry(eid, r.params, { restoreY: restoreY });
+  }
+  lastHashSeen = thisHash;
   if (!p.length) return viewHome();
   if (p[0] === "browse") return viewBrowse();
   if (p[0] === "volume" && p[1]) return viewVolume(p[1], r.params);
-  if (p[0] === "entry" && p[1]) return viewEntry(p.slice(1).join("/"));
   if (p[0] === "search") return viewSearch(r.params);
   if (p[0] === "intentions") return viewIntentions();
   if (p[0] === "intention" && p[1]) return viewIntention(p[1]);

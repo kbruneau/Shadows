@@ -1,9 +1,12 @@
 /* Book of Shadows service worker.
    App shell and images: cache first.
-   Catalog API GETs (volumes, entries, search, facets, today): stale while revalidate.
+   Catalog API GETs (volumes, search, facets, today): stale while revalidate.
+   Entry GETs (/api/entries/*) embed the caller's personal layer, so they are
+   network first like the personal layer (cache is only the offline fallback);
+   stale-while-revalidate showed one-beat-stale notes/favorites after a change.
    Personal layer (/api/me/*): network first, never cache writes, GETs fall back to cache.
    Offline navigation fallback: serve the cached shell with an offline notice. */
-var VERSION = "bos-v1";
+var VERSION = "bos-v2";
 var SHELL_CACHE = VERSION + "-shell";
 var CATALOG_CACHE = VERSION + "-catalog";
 var PERSONAL_CACHE = VERSION + "-personal";
@@ -36,6 +39,9 @@ function isCatalogApi(url) {
 function isPersonalApi(url) {
   return url.pathname.indexOf("/api/me/") === 0;
 }
+function isEntryApi(url) {
+  return url.pathname.indexOf("/api/entries/") === 0;
+}
 
 self.addEventListener("fetch", function (event) {
   var req = event.request;
@@ -60,7 +66,7 @@ self.addEventListener("fetch", function (event) {
 
   if (req.method !== "GET") return;
 
-  if (isPersonalApi(url)) {
+  if (isPersonalApi(url) || isEntryApi(url)) {
     event.respondWith(
       fetch(req).then(function (res) {
         if (res.ok) { var copy = res.clone(); caches.open(PERSONAL_CACHE).then(function (c) { c.put(req, copy); }); }

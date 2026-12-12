@@ -582,6 +582,15 @@ html[data-theme="dark"] .toast{ background:#f0ead8; color:#1d1a13; }
 .group-toggle .count-badge{ margin-left:0; }
 .group-chev{ color:var(--accent); font-size:.95rem; }
 .group-show-all{ margin-top:.35rem; }
+/* Volume wading (QA 2026-12-11): section headers on volume pages
+   stick under the top bar while their section is read (same offset
+   as the journal month heads), jump targets land clear of the bar,
+   and the section quick-jump row wraps as quiet chips. */
+.vol-section{ scroll-margin-top:calc(52px + env(safe-area-inset-top) + 10px); }
+.vol-section .result-group-head{ position:sticky; top:calc(52px + env(safe-area-inset-top)); z-index:20; background:var(--bg); padding:.45rem 0; margin-bottom:.6rem; }
+.vol-jump{ display:flex; flex-wrap:wrap; gap:.45rem; align-items:center; margin:0 0 1rem; }
+.vol-jump-label{ font-family:var(--font-ui); font-size:.8rem; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); margin-right:.15rem; }
+.vol-jump .count-badge{ min-width:24px; min-height:24px; font-size:.75rem; }
 /* Finish pass (2026-12-11): Other Sources + volume sections. The
    boundary pill is dashed and quiet: it marks a crossing, it does
    not shout. The Browse block and the Volume 19 cover are set apart

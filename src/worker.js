@@ -1492,7 +1492,11 @@ async function createJournal(env, request, userId) {
       entryDate,
       moonPhase || null,
       body.moon_sign || null,
-      body.materials || null,
+      /* Materials are stored as one comma-joined text value (the
+         editor's free-text field and the Patterns split both use
+         that shape). An array payload used to reach the SQL bind
+         raw and 500 (QA 2026-12-11); coerce it to the stored shape. */
+      Array.isArray(body.materials) ? body.materials.join(', ') : body.materials || null,
       body.narrative || null,
       body.results || null,
       body.results_due || null,
@@ -1521,7 +1525,7 @@ async function updateJournal(env, request, userId, journalId) {
   for (const field of JOURNAL_FIELDS) {
     if (body[field] !== undefined) {
       sets.push(`${field} = ?`);
-      binds.push(body[field]);
+      binds.push(field === 'materials' && Array.isArray(body[field]) ? body[field].join(', ') : body[field]);
     }
   }
   if (sets.length) {

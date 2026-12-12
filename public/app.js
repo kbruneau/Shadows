@@ -553,6 +553,16 @@ function normEntry(raw) {
   e.correspondences = parseMaybe(e.correspondences != null ? e.correspondences : e.correspondences_json, {});
   e.safety = parseMaybe(e.safety != null ? e.safety : e.safety_json, {});
   e.aliases = parseMaybe(e.aliases != null ? e.aliases : e.aliases_json, []);
+  /* The export stores tradition as a stringified list
+     ("['Norse_Germanic_Historical', 'Academic_Historiography']");
+     readers were shown the raw brackets and underscores (QA
+     2026-12-11). Unwrap it to a plain comma list with spaces. */
+  if (typeof e.tradition === "string" && /^\[.*\]$/.test(e.tradition.trim())) {
+    var tradItems = [];
+    var tradRe = /'([^']+)'|"([^"]+)"/g, tradM;
+    while ((tradM = tradRe.exec(e.tradition))) tradItems.push((tradM[1] || tradM[2]).replace(/_/g, " "));
+    if (tradItems.length) e.tradition = tradItems.join(", ");
+  }
   e.sections = parseMaybe(e.sections != null ? e.sections : e.sections_json, {});
   if (!Array.isArray(e.aliases)) e.aliases = e.aliases ? [String(e.aliases)] : [];
   e.images = raw.images || e.images || [];
@@ -612,17 +622,23 @@ function safetyInfo(e) {
   var s = e.safety || {};
   var parts = [];
   var seen = {};
-  SAFETY_KEY_ORDER.forEach(function (k) {
-    var v = s[k];
-    if (v == null || v === "") return;
-    seen[k] = true;
+  /* Boolean flags are never rendered as parts (QA 2026-12-11): the
+     export's flags are schema markers whose plain meaning lives in
+     the notes text, and printing them raw misleads ("Internal use:
+     true" sat beside a lethal-plant warning; "pets: true" appears on
+     nearly every entry, including a god). The Safety level badge and
+     the notes carry the strip; strings and lists still render. */
+  function pushPart(k, v) {
+    if (v == null || v === "" || typeof v === "boolean") return;
     parts.push({ key: k, label: SAFETY_LABELS[k] || titleCase(k), value: v });
+  }
+  SAFETY_KEY_ORDER.forEach(function (k) {
+    seen[k] = true;
+    pushPart(k, s[k]);
   });
   Object.keys(s).forEach(function (k) {
     if (seen[k]) return;
-    var v = s[k];
-    if (v == null || v === "") return;
-    parts.push({ key: k, label: titleCase(k), value: v });
+    pushPart(k, s[k]);
   });
   var level = e.safety_level || (parts.length ? "caution" : null);
   var closed = !!e.closed_practice;
@@ -732,7 +748,7 @@ function entryCard(raw, opts) {
   var badge = safetyBadge(e.safety_level);
   if (badge) { var b = el("span", "safety-icon", badge); meta.appendChild(b); }
   if (meta.children.length) card.appendChild(meta);
-  if (e.summary) card.appendChild(el("p", "summary", e.summary));
+  if (e.summary) { var csum = el("p", "summary"); mdInline(csum, e.summary); card.appendChild(csum); }
   var pairs = corrPairs(e, 3);
   if (pairs.length) {
     var row = el("p", "chip-row");
@@ -915,7 +931,7 @@ function previewBodyContent(e, opts) {
   if (isOtherSources(e)) pills.appendChild(el("span", "pill pill-other", "Other sources"));
   if (pills.children.length) frag.appendChild(pills);
   /* The summary lead, held to three lines. */
-  if (e.summary) frag.appendChild(el("p", "preview-summary", e.summary));
+  if (e.summary) { var psum = el("p", "preview-summary"); mdInline(psum, e.summary); frag.appendChild(psum); }
   /* Connection context: how this entry connects to the one the
      reader is standing on. The verb phrase names the relationship;
      for Mentioned in (incoming) edges the mentioning sentence rides
@@ -925,8 +941,8 @@ function previewBodyContent(e, opts) {
     if (opts.verb) ctxBox.appendChild(el("span", "preview-verb", opts.verb));
     if (opts.context) {
       var ctx = String(opts.context);
-      if (opts.dir === "in" && ctx.length > 140) ctx = ctx.slice(0, 140).replace(/\s+$/, "") + "\u2026";
-      ctxBox.appendChild(el("p", null, ctx));
+      if (opts.dir === "in" && ctx.length > 140) ctxBox.appendChild(el("p", null, mdPlain(ctx.slice(0, 140).replace(/\s+$/, "")) + "\u2026"));
+      else { var ctxP = el("p"); mdInline(ctxP, ctx.replace(/^\s*[-*]\s+/, "")); ctxBox.appendChild(ctxP); }
     }
     frag.appendChild(ctxBox);
   }
@@ -1251,7 +1267,7 @@ function viewTrail(slug) {
     card.appendChild(sumBox);
     entryFor(step.id).then(function (e) {
       sumBox.innerHTML = "";
-      if (e && e.summary) sumBox.appendChild(el("p", "summary", e.summary));
+      if (e && e.summary) { var tsum = el("p", "summary"); mdInline(tsum, e.summary); sumBox.appendChild(tsum); }
       else if (!e) sumBox.appendChild(el("p", "empty-note", "This entry could not be loaded just now. You can still open it below."));
     });
     var why = el("div", "trail-why");
@@ -1802,7 +1818,36 @@ function renderVolumeSections(box, items, num, offset) {
     bySec[s].push(e);
   });
   var state = volSectionStateFor("vol:" + num + "|" + offset, order);
-  order.forEach(function (name) { box.appendChild(volumeSection(name, bySec[name], state)); });
+  var builtSecs = [];
+  order.forEach(function (name) {
+    var secEl = volumeSection(name, bySec[name], state);
+    builtSecs.push({ name: name, sec: secEl, items: bySec[name] });
+    box.appendChild(secEl);
+  });
+  /* Section quick-jump (QA 2026-12-11): with the whole volume on one
+     page, a reader aiming at one pantheon should not scroll past
+     every other. At four or more sections a chip row names each
+     section with its count; a tap opens that section if it rests
+     collapsed and scrolls its header into place (the headers are
+     sticky, so it stays visible while the section is read). */
+  if (builtSecs.length >= 4) {
+    var jump = el("nav", "vol-jump");
+    jump.setAttribute("aria-label", "Sections in this volume");
+    jump.appendChild(el("span", "vol-jump-label", "Sections"));
+    builtSecs.forEach(function (b) {
+      var chip = el("button", "tag chip-btn"); chip.type = "button";
+      chip.appendChild(document.createTextNode(b.name + " "));
+      chip.appendChild(el("span", "count-badge", String(b.items.length)));
+      chip.addEventListener("click", function () {
+        var hb = b.sec.querySelector(".group-toggle");
+        if (hb && hb.getAttribute("aria-expanded") !== "true") hb.click();
+        var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        b.sec.scrollIntoView({ block: "start", behavior: reduce ? "auto" : "smooth" });
+      });
+      jump.appendChild(chip);
+    });
+    box.insertBefore(jump, box.firstChild);
+  }
   /* Entries with no section value form one final unheaded run, in
      list order, after the last section. The scheme assigns every
      active entry a section, so this is a tolerance path, not the
@@ -1983,11 +2028,17 @@ function viewVolume(num, params, opts) {
         byCat[cat].forEach(function (e) { var li2 = el("li"); li2.appendChild(entryCard(e, { hideVolume: true, clampSummary: true })); list.appendChild(li2); });
       });
     }
-    if (offset > 0) { var prev = el("a", null, "Previous entries"); prev.href = "#/volume/" + num + "?offset=" + Math.max(0, offset - limit); pager.appendChild(prev); }
-    if ((total != null && offset + items.length < total) || items.length === limit) {
-      var next = el("a", null, "More entries"); next.href = "#/volume/" + num + "?offset=" + (offset + limit); pager.appendChild(next);
+    if (data.fullSet) {
+      /* Whole volume on one page (see the wading fix in viewVolume):
+         no pager, and the count line is the volume's true size. */
+      if (total != null) root.insertBefore(el("p", "meta-row", total + " entries"), list);
+    } else {
+      if (offset > 0) { var prev = el("a", null, "Previous entries"); prev.href = "#/volume/" + num + "?offset=" + Math.max(0, offset - limit); pager.appendChild(prev); }
+      if ((total != null && offset + items.length < total) || items.length === limit) {
+        var next = el("a", null, "More entries"); next.href = "#/volume/" + num + "?offset=" + (offset + limit); pager.appendChild(next);
+      }
+      if (total != null) root.insertBefore(el("p", "meta-row", "Showing " + (offset + 1) + " to " + (offset + items.length) + " of " + total), list);
     }
-    if (total != null) root.insertBefore(el("p", "meta-row", "Showing " + (offset + 1) + " to " + (offset + items.length) + " of " + total), list);
     /* G5: a return visit (browser Back) restores the reader's place
        in the list, as search and entry pages already do. */
     if (opts.restoreY != null) {
@@ -2001,12 +2052,38 @@ function viewVolume(num, params, opts) {
     apiSoft("/api/volumes"),
     api(pagePath)
   ]).then(function (res) {
-    window.removeEventListener("scroll", onScrollV);
+    var firstData = res[1];
+    var firstItems = asArray(firstData, ["entries", "items", "results"]);
+    var total = (firstData && typeof firstData === "object" && firstData.total != null) ? firstData.total : null;
+    var collect = offset === 0 && total != null && firstItems.length < total;
     if (rendered) {
-      if (touched) return;
-      if (snapPage && res[1] && JSON.stringify(res[1]) === JSON.stringify(snapPage)) return;
-    }
-    renderPage(res[0], res[1]);
+      if (touched) { window.removeEventListener("scroll", onScrollV); return; }
+      if (!(snapPage && firstData && JSON.stringify(firstData) === JSON.stringify(snapPage))) renderPage(res[0], firstData);
+    } else renderPage(res[0], firstData);
+    if (!collect) { window.removeEventListener("scroll", onScrollV); return; }
+    /* Wading fix (QA 2026-12-11): the sectioned Browse shipped on
+       100-entry pages, so a section header's count described only
+       that page's slice (Egyptian Pantheon read 2 on page 1 and 25
+       on page 2) and a section could not be reached whole. Following
+       the pattern the intention and material pages already use, the
+       remaining pages are fetched and the whole volume swaps in
+       (only while the reader has not scrolled or touched a field),
+       so sections, their counts, and the jump row describe the full
+       volume. A failed later page leaves the first page standing. */
+    var collected = firstItems.slice();
+    (function nextPage(off) {
+      if (off >= total) {
+        window.removeEventListener("scroll", onScrollV);
+        if (!touched) renderPage(res[0], { entries: collected, total: total, fullSet: true });
+        return;
+      }
+      api("/api/volumes/" + escId(num) + "/entries?limit=" + limit + "&offset=" + off).then(function (d) {
+        var rows = asArray(d, ["entries", "items", "results"]);
+        if (!rows.length) { window.removeEventListener("scroll", onScrollV); return; }
+        collected = collected.concat(rows);
+        nextPage(off + limit);
+      }).catch(function () { window.removeEventListener("scroll", onScrollV); });
+    })(offset + limit);
   }).catch(function (err) {
     window.removeEventListener("scroll", onScrollV);
     if (rendered) return;
@@ -2096,6 +2173,78 @@ var SECTION_LABELS = {
   avoid: "Avoid", elections: "Elections", combined_elections: "Combined elections"
 };
 function sectionLabel(k) { return SECTION_LABELS[k] || titleCase(k); }
+/* The Edition 1.3 export authors entry prose in markdown (bold, italic,
+   code spans, links, dash lists). Rendering it as raw text showed the
+   markup characters to the reader (QA 2026-12-11). mdInline/mdBlock
+   render a conservative subset into DOM nodes; every character of the
+   source still passes through createTextNode, so nothing in the data
+   can inject markup, and only http(s) links become anchors. */
+function mdInline(parent, text) {
+  var re = /(\*\*[^*]+\*\*|\*[^*\n]+\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+  var last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    var tok = m[0];
+    if (tok.charAt(1) === "*") parent.appendChild(el("strong", null, tok.slice(2, -2)));
+    else if (tok.charAt(0) === "*") parent.appendChild(el("em", null, tok.slice(1, -1)));
+    else if (tok.charAt(0) === "`") parent.appendChild(el("code", null, tok.slice(1, -1)));
+    else {
+      var lm = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(tok);
+      var a = el("a", null, lm[1]); a.href = lm[2]; a.target = "_blank"; a.rel = "noopener";
+      parent.appendChild(a);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+function mdBlock(container, text) {
+  String(text).split(/\n{2,}/).forEach(function (block) {
+    var lines = block.split(/\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+    if (!lines.length) return;
+    if (lines.every(function (l) { return /^[-*]\s+/.test(l); })) {
+      var ul = el("ul");
+      lines.forEach(function (l) { var li = el("li"); mdInline(li, l.replace(/^[-*]\s+/, "")); ul.appendChild(li); });
+      container.appendChild(ul);
+      return;
+    }
+    lines.forEach(function (l) {
+      var h = /^(#{1,3})\s+(.*)$/.exec(l);
+      if (h) { var hd = el(h[1].length === 1 ? "h3" : "h4"); mdInline(hd, h[2]); container.appendChild(hd); return; }
+      var p = el("p"); mdInline(p, l); container.appendChild(p);
+    });
+  });
+}
+function normProseText(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim().toLowerCase(); }
+/* Connection context strings and target summaries carry the same
+   export markdown; they render through mdInline like section prose.
+   A leading dash bullet is dropped (the row is already a list item in
+   spirit). Truncated Mentioned-in text is plainified instead, because
+   a cut can split a markdown pair and leave raw markers behind. */
+function mdContextP(text) {
+  var p = el("p", "conn-context");
+  mdInline(p, String(text).replace(/^\s*[-*]\s+/, ""));
+  return p;
+}
+function mdPlain(text) {
+  return String(text).replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\*([^*\n]+)\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+}
+/* Titled export sections that restate a structured block the template
+   already renders (QA 2026-12-11: readers saw Correspondences twice,
+   claims twice, the summary twice). A section is a duplicate only on
+   an exact, checkable match, so richer prose under a similar title is
+   never suppressed: the Correspondences one-liner only when structured
+   pairs exist, Definition & Identification only when it is the summary
+   verbatim, Safety & Contraindications only when it is the safety
+   notes verbatim, and a Claims & Evidence section only when the
+   structured claims list carries the same material. */
+function sectionIsDuplicate(e, k, v) {
+  if (typeof v !== "string") return false;
+  if (k === "Correspondences") return corrPairs(e).length > 0;
+  if (k === "Definition & Identification") return normProseText(v) === normProseText(e.summary) && !!e.summary;
+  if (k === "Safety & Contraindications") return !!(e.safety && e.safety.notes) && normProseText(v) === normProseText(e.safety.notes);
+  if (/Claims & Evidence$/.test(k)) return asArray(e.claims).length > 0;
+  return false;
+}
 /* Keys whose array values read best as linked chips (materials and the
    things a working is made of). */
 var CHIP_KEYS = { ingredients: 1, materials: 1, tools: 1, parts_used: 1, offerings: 1, substitutions: 1, sacred_animals: 1, sacred_plants: 1, sacred_places: 1, epithets: 1, keywords: 1, lookalikes: 1, foods: 1 };
@@ -2107,7 +2256,7 @@ function sectionHasContent(v) {
 }
 function renderSectionValue(container, key, value, nameToId) {
   if (typeof value === "string" || typeof value === "number") {
-    String(value).split(/\n{2,}/).forEach(function (para) { if (para.trim()) container.appendChild(el("p", null, para.trim())); });
+    mdBlock(container, String(value));
     return;
   }
   if (Array.isArray(value)) {
@@ -2155,10 +2304,10 @@ function renderFamilySections(container, e, nameToId) {
   var skip = { lore: 1, history: 1, procedure: 1 };
   var order = FAMILY_ORDERS[e.volume_number] || [];
   var keys = [];
-  order.forEach(function (k) { if (!skip[k] && sectionHasContent(sections[k])) keys.push(k); });
+  order.forEach(function (k) { if (!skip[k] && !sectionIsDuplicate(e, k, sections[k]) && sectionHasContent(sections[k])) keys.push(k); });
   Object.keys(sections).forEach(function (k) {
     if (skip[k] || keys.indexOf(k) >= 0) return;
-    if (sectionHasContent(sections[k])) keys.push(k);
+    if (!sectionIsDuplicate(e, k, sections[k]) && sectionHasContent(sections[k])) keys.push(k);
   });
   keys.forEach(function (k) {
     var sec = el("section", "entry-section");
@@ -2243,10 +2392,21 @@ function viewEntry(id, params, opts) {
     if (touched) return;
     /* The fetch already stored its (personal-layer-stripped) shape
        as the new snapshot; identical means nothing to swap, and a
-       degraded response never overwrote the snapshot at all. */
+       degraded response never overwrote the snapshot at all. The
+       comparison is catalog-only by construction, so it must not
+       suppress the swap when the fresh payload carries personal
+       layer the snapshot render lacked (QA 2026-12-11: a note saved
+       on an entry never appeared on that entry again in a warmed
+       profile, because stripped snapshots compared equal forever).
+       Any personal content in the fresh payload forces the swap. */
     var freshSnap = snapRead(path);
-    if (freshSnap && JSON.stringify(freshSnap) === JSON.stringify(snap)) return;
-    renderEntry(root, normEntry(raw), params, restoreY);
+    var freshEntry = normEntry(raw);
+    var myArrived = !!(freshEntry.my && Object.keys(freshEntry.my).some(function (k) {
+      var v = freshEntry.my[k];
+      return Array.isArray(v) ? v.length > 0 : !!v;
+    }));
+    if (freshSnap && JSON.stringify(freshSnap) === JSON.stringify(snap) && !myArrived) return;
+    renderEntry(root, freshEntry, params, restoreY);
   }).catch(function (err) {
     window.removeEventListener("scroll", onScroll);
     if (rendered) return;
@@ -2260,6 +2420,35 @@ function viewEntry(id, params, opts) {
        instead of losing it; the queue dedupes per entry. */
     api("/api/me/read", { method: "POST", body: { entry_id: id }, silentQueue: true }).catch(function () {});
   }
+  /* Scroll fraction for Continue resume (N5). Nothing ever wrote it
+     (QA 2026-12-11: /api/me/continue returned scroll_fraction null
+     for every entry, so "Left off at N%" and resume were dead in
+     real use despite the API and reader existing). Report the
+     reader's position debounced while they scroll, and once more
+     when the tab hides; the endpoint keeps the fraction on the
+     read row the open already created. The listener removes itself
+     once the route has moved on. */
+  var lastFrac = -1, fracTimer = null;
+  function reportFraction() {
+    var max = document.documentElement.scrollHeight - window.innerHeight;
+    if (max <= 0) return;
+    var f = Math.min(1, Math.max(0, window.scrollY / max));
+    if (Math.abs(f - lastFrac) < 0.02) return;
+    lastFrac = f;
+    api("/api/me/read", { method: "POST", body: { entry_id: id, scroll_fraction: Math.round(f * 1000) / 1000 }, silentQueue: true }).catch(function () {});
+  }
+  function onScrollFrac() {
+    if (location.hash.indexOf("/entry/" + id) === -1) {
+      window.removeEventListener("scroll", onScrollFrac);
+      document.removeEventListener("visibilitychange", onVisFrac);
+      return;
+    }
+    window.clearTimeout(fracTimer);
+    fracTimer = window.setTimeout(reportFraction, 600);
+  }
+  function onVisFrac() { if (document.visibilityState === "hidden") reportFraction(); }
+  window.addEventListener("scroll", onScrollFrac, { passive: true });
+  document.addEventListener("visibilitychange", onVisFrac);
 }
 
 function renderEntry(root, e, params, restoreY) {
@@ -2426,16 +2615,29 @@ function renderEntry(root, e, params, restoreY) {
 
   /* M3: arriving from Materials (&from=materials in the hash) pins a
      Use it for panel directly under the safety strip, above the
-     summary. It is built from this entry's own outgoing used_in and
-     ingredient_of edges, split by the target's volume: XVI targets
-     are workings, XVII targets are formulas. Arriving any other way
-     there is no pin; the same edges appear in their normal place in
-     Connections. A material with no such edges shows its normal
-     entry (M4), so the panel renders only when a group is non-empty. */
+     summary. It is built from this entry's use edges, split by the
+     other entry's volume: XVI entries are workings, XVII entries are
+     formulas. Arriving any other way there is no pin; the same edges
+     appear in their normal place in Connections. A material with no
+     such edges shows its normal entry (M4), so the panel renders
+     only when a group is non-empty. */
   if (params.get("from") === "materials") {
     var useWorkings = [], useFormulas = [];
     (e.edges_out || []).forEach(function (x) {
       if (x.type !== "used_in" && x.type !== "ingredient_of") return;
+      if (x.volume_number === 16) useWorkings.push(x);
+      else if (x.volume_number === 17) useFormulas.push(x);
+    });
+    /* The enriched corpus expresses "used in" from the working's
+       side: the material carries INCOMING edges typed INGREDIENT_LINK
+       or CROSS_VOLUME_SYNTHESIS from Volume XVI/XVII entries (QA
+       2026-12-11: Rosemary has five such, and no outgoing used_in at
+       all, so the pin could never fire). Read those too, grouped by
+       the source's volume exactly as the outgoing form groups by the
+       target's. */
+    (e.edges_in || []).forEach(function (x) {
+      var t = String(x.type || "").toLowerCase();
+      if (t !== "used_in" && t !== "ingredient_of" && t !== "ingredient_link" && t !== "cross_volume_synthesis") return;
       if (x.volume_number === 16) useWorkings.push(x);
       else if (x.volume_number === 17) useFormulas.push(x);
     });
@@ -2520,7 +2722,8 @@ function renderEntry(root, e, params, restoreY) {
      carries one (never invented). (pairs, sources, claims, and
      totalEdges are computed at the top of renderEntry.) */
   if (e.summary) {
-    var lead = el("p", "lead-summary", e.summary);
+    var lead = el("p", "lead-summary");
+    mdInline(lead, e.summary);
     lead.id = "entry-summary";
     root.appendChild(lead);
   }
@@ -2579,7 +2782,7 @@ function renderEntry(root, e, params, restoreY) {
   var sectionsObj = e.sections || {};
   var familyKeyCount = 0;
   Object.keys(sectionsObj).forEach(function (k) {
-    if (k !== "lore" && k !== "history" && k !== "procedure" && sectionHasContent(sectionsObj[k])) familyKeyCount++;
+    if (k !== "lore" && k !== "history" && k !== "procedure" && !sectionIsDuplicate(e, k, sectionsObj[k]) && sectionHasContent(sectionsObj[k])) familyKeyCount++;
   });
   var hasDetails = familyKeyCount > 0 || !!e.description || sectionHasContent(sectionsObj.lore) || sectionHasContent(sectionsObj.history) || !!e.uses || sectionHasContent(sectionsObj.procedure);
   var chipNav = null;
@@ -2618,12 +2821,23 @@ function renderEntry(root, e, params, restoreY) {
     function proseSection(title, body) {
       if (!sectionHasContent(body)) return;
       prose.appendChild(el("h2", null, title));
-      String(body).split(/\n{2,}/).forEach(function (para) { if (para.trim()) prose.appendChild(el("p", null, para.trim())); });
+      mdBlock(prose, String(body));
     }
     proseSection("Description", e.description);
     proseSection("Lore and history", sectionsObj.lore);
     proseSection("History", sectionsObj.history);
-    proseSection("Uses and workings", e.uses);
+    /* The export also stores the uses text as the head of a titled
+       Uses section (often truncated to 400 chars in the uses field);
+       rendering both repeats it. The titled section wins when it
+       carries the uses text as its opening. */
+    var usesDup = false;
+    if (e.uses && normProseText(e.uses).length >= 40) {
+      var usesNorm = normProseText(e.uses);
+      usesDup = Object.keys(sectionsObj).some(function (k) {
+        return typeof sectionsObj[k] === "string" && normProseText(sectionsObj[k]).indexOf(usesNorm) === 0;
+      });
+    }
+    if (!usesDup) proseSection("Uses and workings", e.uses);
     if (sectionHasContent(sectionsObj.procedure)) proseSection("How it is done", sectionsObj.procedure);
     if (prose.children.length) detailsWrap.appendChild(prose);
     if (detailsWrap.children.length) main.appendChild(detailsWrap);
@@ -2745,13 +2959,13 @@ function renderEntry(root, e, params, restoreY) {
         openPreview(item.id, pv, { verb: edgeVerb(item.type, item.dir), context: item.context || "", dir: item.dir });
       });
       li.appendChild(pv);
-      if (item.summary) li.appendChild(el("p", "conn-context", item.summary));
+      if (item.summary) li.appendChild(mdContextP(item.summary));
       if (item.context) {
         /* E4: Mentioned-in (incoming) context truncates at 140
            characters in the list; the full text lives in the preview. */
         var ctx = item.context;
-        if (grp.dir === "in" && ctx.length > 140) ctx = ctx.slice(0, 140).replace(/\s+$/, "") + "\u2026";
-        li.appendChild(el("p", "conn-context", ctx));
+        if (grp.dir === "in" && ctx.length > 140) li.appendChild(el("p", "conn-context", mdPlain(ctx.slice(0, 140).replace(/\s+$/, "")) + "\u2026"));
+        else li.appendChild(mdContextP(ctx));
       }
       ul.appendChild(li);
     });
@@ -2831,9 +3045,10 @@ function renderEntry(root, e, params, restoreY) {
      before My Layer. Labels per E7: "Previous in Volume II" with the
      entry's volume as a roman numeral; arrival via a collection reads
      "Previous in this collection". A missing side renders NOTHING (no
-     placeholder card). Order still follows the volume; collection
-     ORDER arrives with the Phase 5/6 collections work and is not
-     faked here, only the label follows the arrival context. */
+     placeholder card). Collection order was labelled before it was
+     real (QA 2026-12-11: "Next in this collection" walked to the
+     next VOLUME entry); the fetch below rebuilds the pair from the
+     collection's own saved order as soon as it lands. */
   var inCollection = viaMatch && viaMatch[1] === "collection";
   var prevLabel = inCollection ? "Previous in this collection" : "Previous in Volume " + toRoman(e.volume_number);
   var nextLabel = inCollection ? "Next in this collection" : "Next in Volume " + toRoman(e.volume_number);
@@ -2841,6 +3056,31 @@ function renderEntry(root, e, params, restoreY) {
   if (e.prev) { var pa = el("a"); pa.href = "#/entry/" + escId(e.prev.id || e.prev); pa.setAttribute("data-nav-row", ""); pa.appendChild(el("span", "pn-label", prevLabel)); pa.appendChild(el("span", "pn-name", e.prev.name || "Previous entry")); pn.appendChild(pa); }
   if (e.next) { var na = el("a"); na.href = "#/entry/" + escId(e.next.id || e.next); na.setAttribute("data-nav-row", ""); na.appendChild(el("span", "pn-label", nextLabel)); na.appendChild(el("span", "pn-name", e.next.name || "Next entry")); pn.appendChild(na); }
   if (pn.children.length) main.appendChild(pn);
+  if (inCollection) {
+    var collId = viaMatch[2];
+    apiSoft("/api/me/collections/" + encodeURIComponent(collId)).then(function (data) {
+      var c = data && data.collection ? data.collection : data;
+      if (!c) return;
+      var cItems = asArray(c.items, ["items", "entries"]).slice()
+        .sort(function (a, b) { return (a.position || 0) - (b.position || 0); });
+      var cIds = cItems.map(function (it) { var en = it.entry || it; return { id: en.id || it.entry_id, name: en.name || "" }; })
+        .filter(function (x) { return !!x.id; });
+      var cIdx = cIds.map(function (x) { return x.id; }).indexOf(e.id);
+      if (cIdx === -1) return;
+      pn.innerHTML = "";
+      function pnCollLink(item, label) {
+        var a = el("a"); a.href = "#/entry/" + escId(item.id) + "?via=collection:" + collId;
+        a.setAttribute("data-nav-row", "");
+        a.appendChild(el("span", "pn-label", label));
+        a.appendChild(el("span", "pn-name", item.name || "Entry"));
+        return a;
+      }
+      if (cIdx > 0) pn.appendChild(pnCollLink(cIds[cIdx - 1], prevLabel));
+      if (cIdx < cIds.length - 1) pn.appendChild(pnCollLink(cIds[cIdx + 1], nextLabel));
+      if (pn.children.length && !pn.parentElement) main.appendChild(pn);
+      if (!pn.children.length && pn.parentElement) pn.remove();
+    }).catch(function () { /* the volume pair stays as rendered */ });
+  }
 
   /* Step 16: My Layer. */
   root.appendChild(buildMyLayer(e));
@@ -3872,7 +4112,19 @@ function renderSearchResults(box, countLine, data, items, displayTotal, params, 
   box.innerHTML = "";
   var facetKeys = FACET_DEFS.map(function (f) { return f.key; });
   var m = facetKeys.filter(function (k) { return !!params.get(k); }).length;
-  countLine.textContent = displayTotal + (displayTotal === 1 ? " result" : " results") + (m ? " \u00B7 " + m + (m === 1 ? " filter" : " filters") + " on" : "");
+  /* Truncation honesty (QA 2026-12-11): the fetch is capped at 200
+     while the API total for a common word now runs to hundreds or
+     thousands (protection 423, moon 3,783). The line used to print
+     the API total while the sections below summed to the 200 listed,
+     breaking the finish-pass rule that counts sum to what is shown
+     and promising results the page can never reach. When the set is
+     truncated the line names both numbers; the whole-set form is
+     unchanged. Paging the remainder in is a design decision, logged
+     in DECISIONS.md, not silently chosen here. */
+  var countText = displayTotal > items.length
+    ? items.length + " of " + displayTotal + " results"
+    : displayTotal + (displayTotal === 1 ? " result" : " results");
+  countLine.textContent = countText + (m ? " \u00B7 " + m + (m === 1 ? " filter" : " filters") + " on" : "");
   if (!items.length) {
     var zeroList = el("ul", "card-list");
     zeroList.appendChild(noResultsItem(data, params));
@@ -4976,14 +5228,14 @@ function viewAtlas(id, params) {
         openPreview(nid, pv, { verb: edgeVerb(key.split("|")[0], dir), context: ctx || "", dir: dir });
       });
       li.appendChild(pv);
-      if (node.summary) li.appendChild(el("p", "conn-context", node.summary));
+      if (node.summary) li.appendChild(mdContextP(node.summary));
       var ctx = m.treeContext[nid] || "";
       if (!ctx && (m.depth[nid] || 0) > 1 && m.parent[nid] && m.nodes[m.parent[nid]]) {
         ctx = "Via " + m.nodes[m.parent[nid]].name;
       }
       if (ctx) {
-        if (dir === "in" && ctx.length > 140) ctx = ctx.slice(0, 140).replace(/\s+$/, "") + "\u2026";
-        li.appendChild(el("p", "conn-context", ctx));
+        if (dir === "in" && ctx.length > 140) li.appendChild(el("p", "conn-context", mdPlain(ctx.slice(0, 140).replace(/\s+$/, "")) + "\u2026"));
+        else li.appendChild(mdContextP(ctx));
       }
       ul.appendChild(li);
     });
@@ -5569,7 +5821,7 @@ function viewCollectionPrint(id, params) {
         var li = el("li", "print-item");
         var a = el("a", null, e.name); a.href = "#/entry/" + escId(e.id);
         li.appendChild(a);
-        if (e.summary) li.appendChild(el("p", "summary", e.summary));
+        if (e.summary) { var isum = el("p", "summary"); mdInline(isum, e.summary); li.appendChild(isum); }
         if (item.note) li.appendChild(el("p", "claim-note", item.note));
         if (notesByEntry && notesByEntry[e.id]) {
           notesByEntry[e.id].forEach(function (n) {

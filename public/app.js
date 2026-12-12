@@ -517,10 +517,35 @@ function normVolume(v) {
     title: v.title || v.name || ("Volume " + (v.number || "")),
     slug: v.slug || "",
     subtitle: v.subtitle || "",
+    corpus: v.corpus || null,
     count: v.count != null ? v.count : (v.entry_count != null ? v.entry_count : v.total),
     built: v.built_count != null ? v.built_count : null,
     catalog: v.catalog_count != null ? v.catalog_count : null
   };
+}
+/* The ONE Other Sources predicate (scheme confirmed by the Gemini
+   lane, 2026-12-11): every entry carries a corpus field, "core" for
+   Volumes I-XVIII and "other_sources" for Volume 19, whose entries
+   live apart from the Wiccan core. Until the refreshed export lands,
+   payloads may lack corpus; volume_number 19 is the reserved
+   fallback signal, and with neither present nothing is Other
+   Sources and nothing extra renders. Accepts an entry, an edge
+   target, a graph node, or a normalized volume. */
+function isOtherSources(x) {
+  if (!x) return false;
+  if (x.corpus != null) return x.corpus === "other_sources";
+  var n = x.volume_number != null ? x.volume_number : x.number;
+  return Number(n) === 19;
+}
+/* The boundary tag for a connection between the entry being read
+   (center) and one of its connection targets: crossing the corpus
+   boundary is derived from the two endpoints, never stored on the
+   edge. Returns the tag text, or null when both sit on one side. */
+function boundaryTagFor(center, target) {
+  var c = isOtherSources(center), t = isOtherSources(target);
+  if (t && !c) return "Other sources";
+  if (c && !t) return "In the core book";
+  return null;
 }
 function normEntry(raw) {
   if (!raw) return null;
@@ -561,6 +586,7 @@ function normEdges(grouped, dir) {
       summary: other.summary || "",
       status: other.status || item.status || "",
       volume_number: other.volume_number != null ? other.volume_number : other.volume,
+      corpus: other.corpus || item.corpus || null,
       safety_level: other.safety_level || null
     });
   }
@@ -885,6 +911,8 @@ function previewBodyContent(e, opts) {
   else if (e.status === "catalog") pills.appendChild(el("span", "pill pill-catalog", "Catalog entry"));
   if (e.category) pills.appendChild(el("span", "pill", e.category));
   if (e.volume_number != null) pills.appendChild(el("span", "pill", "Volume " + e.volume_number + (e.volume_title ? " \u00B7 " + e.volume_title : "")));
+  /* Part 4: an Other Sources entry says so in its own preview. */
+  if (isOtherSources(e)) pills.appendChild(el("span", "pill pill-other", "Other sources"));
   if (pills.children.length) frag.appendChild(pills);
   /* The summary lead, held to three lines. */
   if (e.summary) frag.appendChild(el("p", "preview-summary", e.summary));
@@ -1654,11 +1682,17 @@ function viewHome() {
 }
 
 /* Shared by Home and the Browse tab: the canonical 18-volume list. */
-function fillVolumeList(list) {
+function fillVolumeList(list, osBox) {
   function renderVols(data) {
     var vols = asArray(data, ["volumes", "results"]).map(normVolume);
     list.innerHTML = "";
+    if (osBox) osBox.innerHTML = "";
     vols.sort(function (a, b) { return (a.number || 0) - (b.number || 0); });
+    /* Other Sources (Part 4): the OS volume never renders as a
+       nineteenth card in the core grid. It gets its own separated
+       block below the grid, and only when such a volume exists. */
+    var osVols = vols.filter(function (v) { return isOtherSources(v); });
+    vols = vols.filter(function (v) { return !isOtherSources(v); });
     vols.forEach(function (v) {
       var li = el("li", "volume-item");
       var a = el("a"); a.href = "#/volume/" + v.number;
@@ -1672,6 +1706,21 @@ function fillVolumeList(list) {
       li.appendChild(a); list.appendChild(li);
     });
     if (!vols.length) list.appendChild(el("li", null, "No volumes returned yet."));
+    if (osBox && osVols.length) {
+      var osv = osVols[0];
+      var block = el("section", "other-sources-block");
+      block.setAttribute("aria-label", "Other Sources");
+      block.appendChild(el("h2", null, "Other Sources"));
+      block.appendChild(el("p", "os-boundary", "The book's core is Wiccan. These entries come from other traditions and sources, kept apart from the eighteen volumes, and cross-linked where the same subject appears in both."));
+      var door = el("a", "os-door");
+      door.href = "#/volume/" + osv.number;
+      door.appendChild(el("span", "os-door-title", "Open Other Sources"));
+      if (osv.built != null && osv.catalog != null) door.appendChild(el("span", "v-count", osv.built + " built \u00B7 " + osv.catalog + " in catalog"));
+      else if (osv.count != null) door.appendChild(el("span", "v-count", osv.count + " entries"));
+      door.appendChild(el("span", "continue-arrow", "\u2192"));
+      block.appendChild(door);
+      osBox.appendChild(block);
+    }
   }
   /* Instant paint: the snapshot renders first; the fresh list swaps
      in only when it actually differs. */
@@ -1701,15 +1750,112 @@ function viewBrowse() {
   if (lastVol && browseSeen) {
     var cont = el("a", "continue-volume");
     cont.href = "#/volume/" + encodeURIComponent(lastVol);
-    cont.appendChild(el("span", "continue-label", "Continue in Volume " + toRoman(lastVol)));
+    cont.appendChild(el("span", "continue-label", String(lastVol) === "19" ? "Continue in Other Sources" : "Continue in Volume " + toRoman(lastVol)));
     cont.appendChild(el("span", "continue-arrow", "\u2192"));
     root.appendChild(cont);
   }
   var list = el("ul", "volume-grid");
   for (var si = 0; si < 6; si++) { var sli = el("li"); sli.appendChild(el("div", "skel skel-row")); list.appendChild(sli); }
   root.appendChild(list);
+  /* Other Sources renders into its own container below the grid
+     (Part 4), never as a grid card. */
+  var osBox = el("div", "browse-other-sources");
+  root.appendChild(osBox);
   setView(root, "Browse by Volume");
-  fillVolumeList(list);
+  fillVolumeList(list, osBox);
+}
+
+/* ---------- volume sections (Part 3) ----------
+   The section an entry belongs to inside its volume rides on the
+   entry record itself as `section` (a display name), per the
+   confirmed scheme in ~/workspace/book-of-shadows/data/
+   sections-scheme.md. Grouping reads entry.section ONLY; category
+   is a different field and is never treated as the section. */
+function sectionOf(raw) {
+  var e = normEntry(raw);
+  var s = e && e.section;
+  return typeof s === "string" ? s.trim() : "";
+}
+/* Section open and show-all states live per volume page (number +
+   offset) for the session and reset when the page key changes (G5).
+   Default rule: a page with 3 or fewer sections rests with all of
+   them open; a page with more opens only the first section, the
+   rest collapsed with their rows unrendered, the same discipline
+   as the search sections. An open section renders its first 25
+   entries with a "Show all N in <Section>" expander. */
+var volSectionState = { key: "", open: null, showAll: {} };
+function volSectionStateFor(key, names) {
+  if (volSectionState.key !== key || !volSectionState.open) {
+    var open = {};
+    names.forEach(function (n, i) { if (names.length <= 3 || i === 0) open[n] = true; });
+    volSectionState = { key: key, open: open, showAll: {} };
+  }
+  return volSectionState;
+}
+var VOLUME_SECTION_CAP = 25;
+function renderVolumeSections(box, items, num, offset) {
+  var bySec = {}, order = [], unsectioned = [];
+  items.forEach(function (e) {
+    var s = sectionOf(e);
+    if (!s) { unsectioned.push(e); return; }
+    if (!bySec[s]) { bySec[s] = []; order.push(s); }
+    bySec[s].push(e);
+  });
+  var state = volSectionStateFor("vol:" + num + "|" + offset, order);
+  order.forEach(function (name) { box.appendChild(volumeSection(name, bySec[name], state)); });
+  /* Entries with no section value form one final unheaded run, in
+     list order, after the last section. The scheme assigns every
+     active entry a section, so this is a tolerance path, not the
+     expected shape. */
+  if (unsectioned.length) {
+    var ul = el("ul", "card-list card-list-compact vol-unsectioned");
+    unsectioned.forEach(function (e) {
+      var li = el("li"); li.appendChild(entryCard(e, { hideVolume: true, clampSummary: true })); ul.appendChild(li);
+    });
+    box.appendChild(ul);
+  }
+}
+function volumeSection(name, items, state) {
+  var sec = el("section", "result-group vol-section");
+  var head = el("h2", "result-group-head");
+  var hb = el("button", "group-toggle"); hb.type = "button";
+  hb.appendChild(el("span", "group-name", name));
+  hb.appendChild(el("span", "count-badge", String(items.length)));
+  var chev = el("span", "group-chev", "\u25B8");
+  hb.appendChild(chev);
+  head.appendChild(hb);
+  sec.appendChild(head);
+  var body = el("div", "result-group-body");
+  sec.appendChild(body);
+  function isOpen() { return !!state.open[name]; }
+  function paint() {
+    hb.setAttribute("aria-expanded", String(isOpen()));
+    chev.textContent = isOpen() ? "\u25BE" : "\u25B8";
+    body.innerHTML = "";
+    if (!isOpen()) return;
+    var showAll = !!state.showAll[name];
+    var shown = (items.length > VOLUME_SECTION_CAP && !showAll) ? items.slice(0, VOLUME_SECTION_CAP) : items;
+    var list = el("ul", "card-list card-list-compact");
+    shown.forEach(function (e) {
+      var li = el("li"); li.appendChild(entryCard(e, { hideVolume: true, clampSummary: true })); list.appendChild(li);
+    });
+    body.appendChild(list);
+    if (items.length > VOLUME_SECTION_CAP) {
+      var sb = el("button", "btn btn-quiet group-show-all", showAll ? "Show fewer" : "Show all " + items.length + " in " + name);
+      sb.type = "button";
+      sb.addEventListener("click", function () {
+        if (showAll) delete state.showAll[name]; else state.showAll[name] = true;
+        paint();
+      });
+      body.appendChild(sb);
+    }
+  }
+  hb.addEventListener("click", function () {
+    if (isOpen()) delete state.open[name]; else state.open[name] = true;
+    paint();
+  });
+  paint();
+  return sec;
 }
 
 /* ---------- views: volume ---------- */
@@ -1733,11 +1879,13 @@ var VOLUME_INTROS = {
   17: "Formulary collects recipes and preparations: oils, washes, powders, inks, and more.",
   18: "Spirits & the Dead covers spirits, angels, demons, and the honored dead."
 };
-function viewVolume(num, params) {
+function viewVolume(num, params, opts) {
+  opts = opts || {};
   var root = el("div");
   var bc = el("nav", "breadcrumb"); bc.setAttribute("aria-label", "Breadcrumb");
   bc.innerHTML = ""; var home = el("a", null, "Home"); home.href = "#/"; bc.appendChild(home);
-  bc.appendChild(document.createTextNode(" \u203A Volume " + num));
+  var bcTail = el("span", null, " \u203A Volume " + num);
+  bc.appendChild(bcTail);
   root.appendChild(bc);
   var cover = el("header", "volume-cover framed");
   var h = el("h1", null, "Volume " + num); cover.appendChild(h);
@@ -1765,6 +1913,9 @@ function viewVolume(num, params) {
   var status = el("p", "loading", "Loading entries..."); root.appendChild(status);
   var list = el("ul", "card-list card-list-compact"); root.appendChild(list);
   skeletonRowList(5, list);
+  /* Sectioned rendering (Part 3) builds into its own container so a
+     sectioned page never mixes section blocks into the flat list. */
+  var sectionsBox = el("div", "volume-sections"); root.appendChild(sectionsBox);
   var pager = el("div", "prev-next"); root.appendChild(pager);
   setView(root, "Volume " + num);
   var offset = parseInt(params.get("offset") || "0", 10) || 0;
@@ -1781,36 +1932,68 @@ function viewVolume(num, params) {
   function renderPage(volsData, pageData) {
     var vols = asArray(volsData, ["volumes", "results"]).map(normVolume);
     var v = vols.filter(function (x) { return String(x.number) === String(num); })[0];
-    if (v) h.textContent = "Volume " + v.number + ": " + v.title;
+    var isOS = isOtherSources(v) || String(num) === "19";
+    if (v && isOS) {
+      /* Other Sources (Part 4): Volume 19 is not a core volume and
+         never wears the volume treatment. Its cover names it plainly
+         and the boundary line sits under the cover. */
+      h.textContent = "Other Sources";
+      bcTail.textContent = " \u203A Other Sources";
+      cover.classList.add("volume-cover-other");
+      if (!root.querySelector(".os-boundary")) {
+        var osLine = el("p", "os-boundary", "The book's core is Wiccan. These entries come from other traditions and sources, kept here in their own place, and cross-linked where the same subject appears in both.");
+        cover.insertAdjacentElement("afterend", osLine);
+      }
+    } else if (v) h.textContent = "Volume " + v.number + ": " + v.title;
     var data = pageData;
     var items = asArray(data, ["entries", "items", "results"]);
     var total = (data && typeof data === "object" && data.total != null) ? data.total : null;
     status.remove();
     list.innerHTML = "";
+    sectionsBox.innerHTML = "";
     pager.innerHTML = "";
     var oldMeta = root.querySelector(".meta-row");
     if (oldMeta) oldMeta.remove();
     rendered = true;
     if (!items.length) { list.appendChild(el("li", "empty-note", "No entries in this volume yet.")); return; }
-    /* B1: category subheads and the entries inside them follow the
-       volume's own list order as the API returns it (sort_order first),
-       never an alphabetical re-sort. */
-    var byCat = {};
-    var catOrder = [];
-    items.forEach(function (e) {
-      var c = (normEntry(e) || {}).category || "";
-      if (!byCat[c]) { byCat[c] = []; catOrder.push(c); }
-      byCat[c].push(e);
-    });
-    catOrder.forEach(function (cat) {
-      if (cat) { var li = el("li"); li.appendChild(el("h2", null, cat)); list.appendChild(li); }
-      byCat[cat].forEach(function (e) { var li2 = el("li"); li2.appendChild(entryCard(e, { hideVolume: true, clampSummary: true })); list.appendChild(li2); });
-    });
+    /* Part 3: when entries carry a section value, the page groups
+       into headed sections. The grouping key is entry.section ONLY
+       (the confirmed scheme: category is not the section field and
+       is never overloaded as one). With no section values on the
+       page, rendering is exactly the B1 behavior below. Sections
+       follow first-appearance order in the volume's list order,
+       which proxies the sections.json manifest order until the
+       manifest itself is served. */
+    var anySection = items.some(function (e) { return !!sectionOf(e); });
+    if (anySection) {
+      renderVolumeSections(sectionsBox, items, num, offset);
+    } else {
+      /* B1: category subheads and the entries inside them follow the
+         volume's own list order as the API returns it (sort_order
+         first), never an alphabetical re-sort. */
+      var byCat = {};
+      var catOrder = [];
+      items.forEach(function (e) {
+        var c = (normEntry(e) || {}).category || "";
+        if (!byCat[c]) { byCat[c] = []; catOrder.push(c); }
+        byCat[c].push(e);
+      });
+      catOrder.forEach(function (cat) {
+        if (cat) { var li = el("li"); li.appendChild(el("h2", null, cat)); list.appendChild(li); }
+        byCat[cat].forEach(function (e) { var li2 = el("li"); li2.appendChild(entryCard(e, { hideVolume: true, clampSummary: true })); list.appendChild(li2); });
+      });
+    }
     if (offset > 0) { var prev = el("a", null, "Previous entries"); prev.href = "#/volume/" + num + "?offset=" + Math.max(0, offset - limit); pager.appendChild(prev); }
     if ((total != null && offset + items.length < total) || items.length === limit) {
       var next = el("a", null, "More entries"); next.href = "#/volume/" + num + "?offset=" + (offset + limit); pager.appendChild(next);
     }
     if (total != null) root.insertBefore(el("p", "meta-row", "Showing " + (offset + 1) + " to " + (offset + items.length) + " of " + total), list);
+    /* G5: a return visit (browser Back) restores the reader's place
+       in the list, as search and entry pages already do. */
+    if (opts.restoreY != null) {
+      var ry = opts.restoreY;
+      window.requestAnimationFrame(function () { window.scrollTo(0, ry); });
+    }
   }
   var snapPage = snapRead(pagePath);
   if (snapPage) renderPage(snapRead("/api/volumes"), snapPage);
@@ -2083,6 +2266,25 @@ function renderEntry(root, e, params, restoreY) {
   root.innerHTML = "";
   params = params || new URLSearchParams();
   var nameToId = edgeNameMap(e);
+  /* Content signals, computed once up here because the title block
+     already depends on them (see the sparse rule below). */
+  var pairs = corrPairs(e);
+  var sources = asArray(e.sources);
+  var claims = asArray(e.claims);
+  var totalEdges = e.edges_out.length + e.edges_in.length;
+  /* Sparse rule (finish pass, 2026-12-11): an entry the registry
+     marks built whose record carries no text, no correspondences,
+     no intentions, no connections, no claims or sources, and no
+     image is, from the reader's seat, a catalog entry: a name in
+     the book whose full text has not landed yet. It takes the
+     catalog treatment (pill + honest panel) so the page reads as
+     intentionally sparse rather than broken under a "Full entry"
+     claim. The moment any content lands, the same page renders as
+     a full entry with no code change. */
+  var hasSectionContent = Object.keys(e.sections || {}).some(function (k) { return sectionHasContent(e.sections[k]); });
+  var isSparse = e.status === "built" && !e.summary && !e.description && !e.uses && !hasSectionContent
+    && !pairs.length && !(e.intentions && e.intentions.length) && totalEdges === 0
+    && !claims.length && !sources.length && !asArray(e.images).length && !safetyInfo(e);
   /* T-2 (tap-focus scroll): navigation rows on this page take
      pointerdown preventDefault so the first tap acts instead of
      scrolling the row into focus; the click still fires and keyboard
@@ -2099,7 +2301,9 @@ function renderEntry(root, e, params, restoreY) {
   var home = el("a", null, "Home"); home.href = "#/"; home.setAttribute("data-nav-row", ""); bc.appendChild(home);
   bc.appendChild(document.createTextNode(" \u203A "));
   if (e.volume_number != null) {
-    var va = el("a", null, "Volume " + e.volume_number + (e.volume_title ? ": " + e.volume_title : ""));
+    var va = isOtherSources(e)
+      ? el("a", null, "Other Sources")
+      : el("a", null, "Volume " + e.volume_number + (e.volume_title ? ": " + e.volume_title : ""));
     va.href = "#/volume/" + e.volume_number; va.setAttribute("data-nav-row", ""); bc.appendChild(va);
     bc.appendChild(document.createTextNode(" \u203A "));
   }
@@ -2128,7 +2332,7 @@ function renderEntry(root, e, params, restoreY) {
   if (e.latin_name) head.appendChild(el("p", "aliases")).appendChild(el("span", "latin", e.latin_name));
   if (e.pronunciation) head.appendChild(el("p", "pronunciation", "Say: " + e.pronunciation));
   var pills = el("div", "pill-row");
-  if (e.volume_number != null) {
+  if (e.volume_number != null && !isOtherSources(e)) {
     var volPill = el("span", "pill", "Volume " + e.volume_number);
     pills.appendChild(volPill);
     if (e.volume_title) volPill.textContent = "Volume " + e.volume_number + " \u00B7 " + e.volume_title;
@@ -2137,8 +2341,9 @@ function renderEntry(root, e, params, restoreY) {
       if (v && v.title) volPill.textContent = "Volume " + e.volume_number + " \u00B7 " + v.title;
     });
   }
-  if (e.status === "built") pills.appendChild(el("span", "pill pill-built", "Full entry"));
-  else if (e.status === "catalog") pills.appendChild(el("span", "pill pill-catalog", "Catalog entry"));
+  if (e.status === "built" && !isSparse) pills.appendChild(el("span", "pill pill-built", "Full entry"));
+  else if (e.status === "catalog" || isSparse) pills.appendChild(el("span", "pill pill-catalog", "Catalog entry"));
+  if (isOtherSources(e)) pills.appendChild(el("span", "pill pill-other", "Other sources"));
   if (e.tradition) pills.appendChild(el("span", "pill", "Tradition: " + e.tradition));
   if (pills.children.length) head.appendChild(pills);
   root.appendChild(head);
@@ -2257,8 +2462,10 @@ function renderEntry(root, e, params, restoreY) {
     }
   }
 
-  /* Context line for entries with no summary yet: where this page sits. */
-  if (!e.summary && e.volume_number != null) {
+  /* Context line for entries with no summary yet: where this page
+     sits. Sparse entries skip it: the line repeats the volume pill
+     verbatim, and the status panel below does the orienting. */
+  if (!e.summary && !isSparse && e.volume_number != null) {
     var ctxLine = el("p", "entry-context");
     function ctxText(volTitle) {
       return "Volume " + e.volume_number + (volTitle ? " \u00B7 " + volTitle : "") + (e.category ? " \u00B7 " + e.category : "");
@@ -2274,8 +2481,10 @@ function renderEntry(root, e, params, restoreY) {
   }
 
   /* Build state, in plain words. For catalog entries this honest panel
-     replaces the summary, description, and uses (steps 5, 9, 10). */
-  if (e.status === "catalog") {
+     replaces the summary, description, and uses (steps 5, 9, 10).
+     Sparse built entries (see the rule at the top of renderEntry)
+     take the same panel: it is the true statement about their page. */
+  if (e.status === "catalog" || isSparse) {
     var statusCard = el("section", "status-card");
     statusCard.setAttribute("aria-label", "Catalog entry");
     statusCard.appendChild(el("p", null, "Catalog entry: full text in preparation."));
@@ -2308,11 +2517,8 @@ function renderEntry(root, e, params, restoreY) {
 
   /* Step 5: Summary lead, 19px. Catalog entries keep the shipped
      behavior: the honest panel above, plus the summary when the data
-     carries one (never invented). */
-  var pairs = corrPairs(e);
-  var sources = asArray(e.sources);
-  var claims = asArray(e.claims);
-  var totalEdges = e.edges_out.length + e.edges_in.length;
+     carries one (never invented). (pairs, sources, claims, and
+     totalEdges are computed at the top of renderEntry.) */
   if (e.summary) {
     var lead = el("p", "lead-summary", e.summary);
     lead.id = "entry-summary";
@@ -2523,6 +2729,10 @@ function renderEntry(root, e, params, restoreY) {
       nameLink.setAttribute("data-nav-row", "");
       li.appendChild(nameLink);
       if (item.status === "catalog") li.appendChild(el("span", "pill pill-catalog pill-small", "Catalog entry"));
+      /* Part 4: a connection crossing the corpus boundary says so
+         on the row, derived from the two endpoints (boundaryTagFor). */
+      var bTag = boundaryTagFor(e, item);
+      if (bTag) li.appendChild(el("span", "pill pill-other pill-small", bTag));
       var sb = safetyBadge(item.safety_level);
       if (sb) li.appendChild(el("span", "safety-icon", sb));
       if (item.qualifier) {
@@ -3131,9 +3341,13 @@ var FACET_DEFS = [
 var SEARCH_SORTS = [
   ["relevance", "Best match"], ["az", "A to Z"], ["volume", "Volume order"], ["connected", "Most connected"]
 ];
-/* Result families (S1). The corpus has no entry-type field: category
-   holds intentions (Vol XVI) and form types (Vol XVII), never a type,
-   so family derives from the volume, which IS the book's type system.
+/* Result families. Search results grouped by family under Addendum 3
+   S1 until Kyle's 2026-12-11 ruling moved Best match grouping to
+   volumes; the map stays as the documented volume-to-family
+   derivation other surfaces reason with. The corpus has no
+   entry-type field: category holds intentions (Vol XVI) and form
+   types (Vol XVII), never a type, so family derives from the volume,
+   which IS the book's type system.
    Vol V (Natural World) lands in Other unless a future type field says
    otherwise; Vol VII timing joins Festivals & Timing; Vol XVIII spirits
    join Deities & Spirits; Vols I, XIV, XV are Foundations & Craft. */
@@ -3168,12 +3382,19 @@ function dropRecentSearch(q) {
   try { localStorage.setItem(RECENT_KEY, JSON.stringify(recentSearches().filter(function (x) { return x !== q; }))); } catch (e) {}
 }
 
-/* Family expansion states persist per query within the session and
-   reset on a new query (S8). */
-var searchGroupState = { key: "", expanded: {} };
-function groupStateFor(key) {
-  if (searchGroupState.key !== key) searchGroupState = { key: key, expanded: {} };
-  return searchGroupState.expanded;
+/* Search result section states (Kyle's ruling, 2026-12-11): under
+   Best match, results group BY VOLUME; the section holding the
+   top-ranked result starts open and every other section starts
+   collapsed. Open and show-all states live per search (query +
+   facets) for the session and reset on a new search (G5). */
+var searchSectionState = { key: "", open: null, showAll: {} };
+function sectionStateFor(key, strongestVol) {
+  if (searchSectionState.key !== key || !searchSectionState.open) {
+    var open = {};
+    open[strongestVol] = true;
+    searchSectionState = { key: key, open: open, showAll: {} };
+  }
+  return searchSectionState;
 }
 
 /* Filter sheet group open states: first two groups open by default,
@@ -3194,6 +3415,7 @@ function saveFilterGroupStates(s) {
 function facetDisplayValue(key, value, volTitles) {
   if (key === "volume") {
     var n = parseInt(value, 10);
+    if (n === 19) return "Other Sources";
     var t = volTitles && volTitles[n];
     return t ? toRoman(n) + " \u00B7 " + t : toRoman(n);
   }
@@ -3324,7 +3546,7 @@ function viewSearch(params, opts) {
   }
   renderChips();
   root.appendChild(chips);
-  getVolumes().then(function (vols) {
+  var volumesReady = getVolumes().then(function (vols) {
     vols.forEach(function (v) { volTitles[v.number] = v.title; });
     renderChips();
   });
@@ -3362,8 +3584,13 @@ function viewSearch(params, opts) {
       displayTotal = data.total <= rawItems.length ? items.length : Math.max(items.length, data.total - dropped);
     } else displayTotal = items.length;
     status.remove();
-    renderSearchResults(resultsBox, countLine, data, items, displayTotal, params, sort, volTitles);
-    if (opts.restoreY != null) window.scrollTo(0, opts.restoreY);
+    /* Section headers carry volume titles, so the grouped render
+       waits for the (snapshot-cached) volumes list rather than
+       painting bare numerals and patching them later. */
+    volumesReady.then(function () {
+      renderSearchResults(resultsBox, countLine, data, items, displayTotal, params, sort, volTitles);
+      if (opts.restoreY != null) window.scrollTo(0, opts.restoreY);
+    });
     buildFilterSheet();
   }).catch(function (err) {
     resultsBox.innerHTML = "";
@@ -3633,8 +3860,14 @@ function viewSearch(params, opts) {
   }
 }
 
-/* Render the result set: grouped by family under Best match (S1),
-   one flat list for every other sort. */
+/* Render the result set. Under Best match the results group BY
+   VOLUME into collapsible sections (Kyle's ruling, 2026-12-11,
+   superseding the Addendum 3 family grouping): sections appear in
+   the order their first result ranks, the section holding the
+   top-ranked result starts open, and every other section starts
+   collapsed with its rows unrendered. A single-volume set is one
+   open section with its header and count. Every other sort renders
+   one flat list. */
 function renderSearchResults(box, countLine, data, items, displayTotal, params, sort, volTitles) {
   box.innerHTML = "";
   var facetKeys = FACET_DEFS.map(function (f) { return f.key; });
@@ -3646,36 +3879,26 @@ function renderSearchResults(box, countLine, data, items, displayTotal, params, 
     box.appendChild(zeroList);
     return;
   }
-  if (sort !== "relevance" || items.length === 1) { box.appendChild(flatResultList(items)); return; }
+  if (sort !== "relevance") { box.appendChild(flatResultList(items)); return; }
   var key = (params.get("q") || "") + "|" + facetKeys.map(function (k) { return params.get(k) || ""; }).join("|");
-  var expanded = groupStateFor(key);
-  var byFamily = {}, famSeen = [];
-  items.forEach(function (e) {
-    var f = familyOf(normEntry(e));
-    if (!byFamily[f]) { byFamily[f] = []; famSeen.push(f); }
-    byFamily[f].push(e);
-  });
-  if (famSeen.length >= 3) {
-    FAMILY_ORDER.forEach(function (f) {
-      if (byFamily[f]) box.appendChild(resultGroup(f, byFamily[f], f, expanded));
-    });
-    return;
-  }
-  var byVol = {}, volSeen = [];
+  var byVol = {}, volOrder = [];
   items.forEach(function (e) {
     var n = normEntry(e).volume_number;
-    if (!byVol[n]) { byVol[n] = []; volSeen.push(n); }
+    if (!byVol[n]) { byVol[n] = []; volOrder.push(n); }
     byVol[n].push(e);
   });
-  if (volSeen.length >= 2) {
-    volSeen.sort(function (a, b) { return a - b; });
-    volSeen.forEach(function (n) {
-      var label = "Volume " + toRoman(n) + (volTitles && volTitles[n] ? " \u00B7 " + volTitles[n] : "");
-      box.appendChild(resultGroup(label, byVol[n], "Volume " + toRoman(n), expanded));
-    });
-    return;
-  }
-  box.appendChild(flatResultList(items));
+  var state = sectionStateFor(key, normEntry(items[0]).volume_number);
+  volOrder.forEach(function (n) {
+    /* Other Sources (Part 4): Volume 19 results group under their
+       own "Other Sources" header, never a volume numeral, and the
+       section carries the distinct visual mark. */
+    if (Number(n) === 19) {
+      box.appendChild(volumeResultSection("Other Sources", byVol[n], n, state, { other: true }));
+      return;
+    }
+    var label = "Volume " + toRoman(n) + (volTitles && volTitles[n] ? " \u00B7 " + volTitles[n] : "");
+    box.appendChild(volumeResultSection(label, byVol[n], n, state));
+  });
 }
 function flatResultList(items) {
   var list = el("ul", "card-list");
@@ -3684,52 +3907,55 @@ function flatResultList(items) {
   });
   return list;
 }
-/* One collapsible result group (S1 collapse law): 5 or fewer results
-   rest expanded with no toggle; 6 or more show the first 5 with a
-   "Show all N in <Group>" button. The header chevron toggles the same
-   state where a toggle exists. */
-function resultGroup(label, items, toggleName, expanded) {
-  var sec = el("section", "result-group");
+/* One collapsible volume section of search results (Kyle's ruling,
+   2026-12-11). The whole header is the toggle (44px+, aria-expanded,
+   chevron state). A collapsed section renders NO rows, so a broad
+   search stays light; opening paints the rows in place under the
+   header, which never moves because only content below it changes.
+   Inside an open section the first 25 rows render, with a
+   "Show all N in Volume X" expander past that (this replaces the
+   old G1 show-more inside search sections). */
+var SEARCH_SECTION_CAP = 25;
+function volumeResultSection(label, items, volNum, state, opts) {
+  opts = opts || {};
+  var sec = el("section", "result-group" + (opts.other ? " result-group-other" : ""));
   var head = el("h2", "result-group-head");
-  var hasToggle = items.length > 5;
-  var isOpen = !hasToggle || !!expanded[label];
+  var hb = el("button", "group-toggle"); hb.type = "button";
+  hb.appendChild(el("span", "group-name", label));
+  hb.appendChild(el("span", "count-badge", String(items.length)));
+  var chev = el("span", "group-chev", "\u25B8");
+  hb.appendChild(chev);
+  head.appendChild(hb);
+  sec.appendChild(head);
+  var body = el("div", "result-group-body");
+  sec.appendChild(body);
+  function isOpen() { return !!state.open[volNum]; }
   function paint() {
-    var list = sec.querySelector("ul");
-    list.innerHTML = "";
-    var shown = isOpen ? items : items.slice(0, 5);
+    hb.setAttribute("aria-expanded", String(isOpen()));
+    chev.textContent = isOpen() ? "\u25BE" : "\u25B8";
+    body.innerHTML = "";
+    if (!isOpen()) return;
+    var showAll = !!state.showAll[volNum];
+    var shown = (items.length > SEARCH_SECTION_CAP && !showAll) ? items.slice(0, SEARCH_SECTION_CAP) : items;
+    var list = el("ul", "card-list");
     shown.forEach(function (e) {
       var li = el("li"); li.appendChild(entryCard(e, { oneLine: true })); list.appendChild(li);
     });
-    var btn = sec.querySelector(".group-show-all");
-    if (btn) btn.textContent = isOpen ? "Show fewer" : "Show all " + items.length + " in " + toggleName;
-    var chev = sec.querySelector(".group-chev");
-    if (chev) chev.textContent = isOpen ? "\u25BE" : "\u25B8";
-    var headBtn = sec.querySelector(".group-toggle");
-    if (headBtn) headBtn.setAttribute("aria-expanded", String(isOpen));
+    body.appendChild(list);
+    if (items.length > SEARCH_SECTION_CAP) {
+      var sb = el("button", "btn btn-quiet group-show-all", showAll ? "Show fewer" : "Show all " + items.length + " in " + (opts.other ? "Other Sources" : "Volume " + toRoman(volNum)));
+      sb.type = "button";
+      sb.addEventListener("click", function () {
+        if (showAll) delete state.showAll[volNum]; else state.showAll[volNum] = true;
+        paint();
+      });
+      body.appendChild(sb);
+    }
   }
-  function toggle() {
-    isOpen = !isOpen;
-    if (isOpen) expanded[label] = true; else delete expanded[label];
+  hb.addEventListener("click", function () {
+    if (isOpen()) delete state.open[volNum]; else state.open[volNum] = true;
     paint();
-  }
-  if (hasToggle) {
-    var hb = el("button", "group-toggle"); hb.type = "button";
-    hb.appendChild(el("span", "group-name", label));
-    hb.appendChild(el("span", "count-badge", String(items.length)));
-    hb.appendChild(el("span", "group-chev", "\u25BE"));
-    hb.addEventListener("click", toggle);
-    head.appendChild(hb);
-  } else {
-    head.appendChild(el("span", "group-name", label));
-    head.appendChild(el("span", "count-badge", String(items.length)));
-  }
-  sec.appendChild(head);
-  sec.appendChild(el("ul", "card-list"));
-  if (hasToggle) {
-    var sb = el("button", "btn btn-quiet group-show-all"); sb.type = "button";
-    sb.addEventListener("click", toggle);
-    sec.appendChild(sb);
-  }
+  });
   paint();
   return sec;
 }
@@ -4016,7 +4242,10 @@ function viewIntention(name) {
     });
   }
   page(0).then(function (rows) {
-    var entries = rows.map(normEntry).filter(function (e) { return e && e.status !== "duplicate"; });
+    /* Part 4: intention pages are a core-book derivation, so Other
+       Sources entries are excluded here (they keep their own area);
+       the header counts below derive from this same filtered set. */
+    var entries = rows.map(normEntry).filter(function (e) { return e && e.status !== "duplicate" && !isOtherSources(e); });
     var full = entries.filter(function (e) { return e.status === "built"; });
     var catalog = entries.filter(function (e) { return e.status === "catalog"; });
     function noun(n, sing, plur) { return n + " " + (n === 1 ? sing : plur); }
@@ -4111,6 +4340,10 @@ function fetchVolumeEntries(vol) {
 function classEntries(cls) {
   return fetchVolumeEntries(cls.volume).then(function (entries) {
     return entries.filter(function (e) {
+      /* Part 4: material classes are core-book derivations; Other
+         Sources entries never join them. (Classes key on core
+         volumes, so this is a belt-and-braces guard.) */
+      if (isOtherSources(e)) return false;
       if (cls.category) return cls.category.test(e.category || "");
       if (cls.excludeCategory) return !cls.excludeCategory.test(e.category || "");
       return true;
@@ -4325,6 +4558,7 @@ function cmapNode(raw) {
     name: n.name || String((raw && raw.id) || "Entry"),
     summary: n.summary || "",
     volume_number: n.volume_number != null ? n.volume_number : null,
+    corpus: n.corpus || null,
     status: n.status || "",
     degree: raw && raw.degree != null ? raw.degree : null,
     hub: !!(raw && raw.hub)
@@ -4733,6 +4967,8 @@ function viewAtlas(id, params) {
       nameLink.setAttribute("data-nav-row", "");
       li.appendChild(nameLink);
       if (node.status === "catalog") li.appendChild(el("span", "pill pill-catalog pill-small", "Catalog entry"));
+      var nbTag = boundaryTagFor(m.nodes[m.centerId], node);
+      if (nbTag) li.appendChild(el("span", "pill pill-other pill-small", nbTag));
       if (node.hub) li.appendChild(el("span", "claim-note", " \u00B7 " + (node.degree != null ? node.degree : "many") + " connections"));
       var pv = el("button", "btn btn-small conn-preview", "Preview");
       pv.type = "button";
@@ -4890,6 +5126,13 @@ function viewAtlas(id, params) {
       badge.setAttribute("aria-label", "Show " + hidden + " more connections of " + node.name);
       badge.addEventListener("click", function () { expandBranch(nid); });
       pill.appendChild(badge);
+      /* Finish pass: in the narrow quadrant columns the 44px badge
+         beside the name left the name ~36px and split single words
+         mid-word ("Sam/igina"). A badged pill stacks instead: the
+         name takes the pill's full width and the badge sits on its
+         own line under it, the same treatment hub pills already use
+         for their counts. */
+      pill.classList.add("cmap-pill-stacked");
     }
     return pill;
   }
@@ -6514,7 +6757,7 @@ function route() {
   lastHashSeen = thisHash;
   if (!p.length) return viewHome();
   if (p[0] === "browse") return viewBrowse();
-  if (p[0] === "volume" && p[1]) return viewVolume(p[1], r.params);
+  if (p[0] === "volume" && p[1]) return viewVolume(p[1], r.params, { restoreY: wasPop ? savedScrollFor("#/volume/" + p[1]) : null });
   if (p[0] === "search") return viewSearch(r.params, { restoreY: wasPop ? savedScrollFor("#/search") : null });
   if (p[0] === "intentions") return viewIntentions();
   if (p[0] === "intention" && p[1]) return viewIntention(p[1]);

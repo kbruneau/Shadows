@@ -404,6 +404,10 @@ label.field[hidden]{ display:none; }
 button.cmap-pill{ align-items:center; flex-wrap:wrap; gap:.4rem; padding:.45rem .75rem; min-height:44px; font-family:var(--font-ui); font-size:.92rem; color:var(--ink); cursor:pointer; text-align:left; }
 .cmap-pill-main{ display:flex; align-items:center; gap:.4rem; min-height:44px; min-width:0; padding:.45rem .5rem .45rem .75rem; background:none; border:0; font-family:var(--font-ui); font-size:.92rem; color:var(--ink); cursor:pointer; text-align:left; }
 .cmap-pill-badge{ border:0; border-left:1px solid var(--line-soft); background:var(--surface-2); color:var(--accent-strong); font-family:var(--font-ui); font-weight:700; font-size:.9rem; min-width:44px; padding:0 .45rem; cursor:pointer; }
+.cmap-pill-stacked{ flex-direction:column; align-items:stretch; }
+.cmap-pill-stacked .cmap-pill-main{ justify-content:center; }
+.cmap-pill-stacked .cmap-pill-name{ text-align:center; }
+.cmap-pill-stacked .cmap-pill-badge{ border-left:0; border-top:1px solid var(--line-soft); min-height:44px; }
 .cmap-pill-hub{ border-style:dashed; background:var(--surface-2); }
 /* Hub pills render full width in the strip beside their band: the
    name gets the whole grid width to wrap in (two lines at most at
@@ -572,11 +576,30 @@ html[data-theme="dark"] .toast{ background:#f0ead8; color:#1d1a13; }
 .result-group{ margin:0 0 1.4rem; }
 .result-group-head{ font-size:1.15rem; margin:0 0 .6rem; display:flex; align-items:center; }
 .group-toggle{ display:inline-flex; align-items:center; gap:.55rem; background:none; border:0; padding:.3rem 0; min-height:44px; cursor:pointer; font:inherit; color:inherit; text-align:left; }
+.result-group-head .group-toggle{ flex:1; }
 .count-badge{ display:inline-flex; align-items:center; justify-content:center; min-width:28px; min-height:28px; padding:.05rem .45rem; border-radius:999px; background:var(--surface-2); border:1px solid var(--line); font-family:var(--font-ui); font-size:.82rem; font-weight:700; color:var(--ink-soft); }
 .result-group-head .count-badge{ margin-left:.55rem; }
 .group-toggle .count-badge{ margin-left:0; }
 .group-chev{ color:var(--accent); font-size:.95rem; }
 .group-show-all{ margin-top:.35rem; }
+/* Finish pass (2026-12-11): Other Sources + volume sections. The
+   boundary pill is dashed and quiet: it marks a crossing, it does
+   not shout. The Browse block and the Volume 19 cover are set apart
+   with the dashed rule and the deeper surface, never the gold frame
+   the core volumes wear. */
+.pill-other{ background:transparent; border-style:dashed; color:var(--muted); }
+.result-group-other{ border-left:3px solid var(--line); padding-left:.8rem; }
+.result-group-other .count-badge{ border-style:dashed; }
+.other-sources-block{ margin-top:2.2rem; background:var(--surface-2); border:1.5px dashed var(--line); border-radius:var(--radius); padding:16px; }
+.other-sources-block h2{ margin-top:0; }
+.os-boundary{ color:var(--ink-soft); max-width:68ch; }
+.os-door{ display:flex; align-items:center; gap:.7rem; background:var(--surface); border:1px solid var(--line); border-radius:var(--radius); padding:.9rem 1rem; text-decoration:none; color:var(--ink); min-height:44px; margin-top:.8rem; }
+.os-door-title{ font-size:1.1rem; font-weight:700; }
+.os-door .v-count{ color:var(--muted); font-family:var(--font-ui); font-size:.85rem; }
+.os-door .continue-arrow{ margin-left:auto; }
+.volume-cover-other{ background:var(--surface-2); border-style:dashed; box-shadow:none; }
+.volume-sections{ margin-top:.4rem; }
+.vol-unsectioned{ margin-top:1.2rem; }
 .card-oneline .summary{ display:-webkit-box; -webkit-line-clamp:1; -webkit-box-orient:vertical; overflow:hidden; }
 .exit-cards{ display:flex; flex-wrap:wrap; gap:.6rem; margin-top:1rem; }
 

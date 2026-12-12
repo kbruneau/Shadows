@@ -3809,26 +3809,100 @@ function viewSearch(params, opts) {
   /* ---------- results ---------- */
   var query = new URLSearchParams();
   ["q", "volume", "intention", "element", "planet", "safety", "sort"].forEach(function (k) { if (params.get(k)) query.set(k, params.get(k)); });
-  query.set("limit", "200");
+  var PAGE_SIZE = 200;
+  query.set("limit", String(PAGE_SIZE));
   var displayTotal = null;
-  api("/api/search?" + query.toString()).then(function (data) {
+  /* Search paging (QA finding 1, Kyle approved 2026-12-12): the API
+     total for a common word runs past one 200-row page (protection
+     423), and those rows used to be unreachable. Two numbers are
+     tracked separately on purpose: fetchedRaw counts API rows and
+     is the offset basis for the next page (it includes rows the
+     display drops), while allItems is the displayed set. DROP rule:
+     duplicate-status entries never render in reader UI, so they are
+     filtered here and the count line counts what is actually listed
+     (G2); ids are also deduped across pages so an entry can never
+     appear twice. A new query, new filters, a sort change or a Lens
+     all rebuild this view, so paging always restarts at page 1. */
+  var fetchedRaw = 0, lastPageRaw = 0, droppedTotal = 0, apiTotal = null;
+  var allItems = [], seenIds = {}, firstData = null, moreWrap = null, moreBusy = false;
+  function hasMore() {
+    if (apiTotal != null) return fetchedRaw < apiTotal;
+    return lastPageRaw === PAGE_SIZE;
+  }
+  function mergePage(data) {
     var rawItems = asArray(data, ["results", "entries", "items"]);
-    /* DROP rule: duplicate-status entries never render in reader UI,
-       and the frozen search includes them, so they are filtered here
-       and the count line counts what is actually listed (G2). */
-    var items = rawItems.filter(function (e) { return normEntry(e).status !== "duplicate"; });
-    var dropped = rawItems.length - items.length;
-    if (data && data.total != null) {
-      /* Whole set returned: the honest total is the listed count.
-         Larger sets: subtract the duplicates this page carried. */
-      displayTotal = data.total <= rawItems.length ? items.length : Math.max(items.length, data.total - dropped);
-    } else displayTotal = items.length;
+    fetchedRaw += rawItems.length;
+    lastPageRaw = rawItems.length;
+    if (data && data.total != null) apiTotal = data.total;
+    rawItems.forEach(function (e) {
+      var ne = normEntry(e);
+      if (ne.status === "duplicate") { droppedTotal++; return; }
+      if (ne.id != null) {
+        if (seenIds[ne.id]) return;
+        seenIds[ne.id] = true;
+      }
+      allItems.push(e);
+    });
+    if (apiTotal != null) {
+      /* Whole set fetched: the honest total is the listed count.
+         Larger sets: subtract the duplicates the pages carried. */
+      displayTotal = apiTotal <= fetchedRaw ? allItems.length : Math.max(allItems.length, apiTotal - droppedTotal);
+    } else displayTotal = allItems.length;
+  }
+  function paintResults() {
+    renderSearchResults(resultsBox, countLine, firstData, allItems, displayTotal, params, sort, volTitles);
+    paintMoreControl();
+  }
+  /* The Show more control lives at the foot of the list and exists
+     only while unfetched results remain. Section open/show-all
+     state survives an append because it lives in searchSectionState
+     (keyed by query + facets), not in the DOM; sections that first
+     appear on a later page are absent from that state and so start
+     collapsed, while the strongest section was opened by the
+     initial render and stays open. */
+  function paintMoreControl() {
+    if (moreWrap) { moreWrap.remove(); moreWrap = null; }
+    if (!allItems.length || !hasMore()) return;
+    moreWrap = el("div", "search-more");
+    var b = el("button", "btn", "Show more results");
+    b.type = "button";
+    b.addEventListener("click", loadMore);
+    moreWrap.appendChild(b);
+    resultsBox.appendChild(moreWrap);
+  }
+  function loadMore() {
+    if (moreBusy || !moreWrap) return;
+    moreBusy = true;
+    var b = moreWrap.querySelector("button");
+    if (b) { b.disabled = true; b.textContent = "Loading..."; }
+    var next = new URLSearchParams(query);
+    next.set("offset", String(fetchedRaw));
+    next.set("limit", String(PAGE_SIZE));
+    api("/api/search?" + next.toString()).then(function (data) {
+      moreBusy = false;
+      var y = window.scrollY;
+      mergePage(data);
+      paintResults();
+      /* Appending must not move the reader: the grouped re-render
+         can grow open sections above the fold, so the scroll
+         position is restored exactly. */
+      window.scrollTo(0, y);
+    }).catch(function () {
+      moreBusy = false;
+      /* Already-shown rows are untouched; the control itself
+         carries the failure and offers the retry. */
+      if (b && b.isConnected) { b.disabled = false; b.textContent = "Could not load more. Try again"; }
+    });
+  }
+  api("/api/search?" + query.toString()).then(function (data) {
+    firstData = data;
+    mergePage(data);
     status.remove();
     /* Section headers carry volume titles, so the grouped render
        waits for the (snapshot-cached) volumes list rather than
        painting bare numerals and patching them later. */
     volumesReady.then(function () {
-      renderSearchResults(resultsBox, countLine, data, items, displayTotal, params, sort, volTitles);
+      paintResults();
       if (opts.restoreY != null) window.scrollTo(0, opts.restoreY);
     });
     buildFilterSheet();
@@ -4112,15 +4186,15 @@ function renderSearchResults(box, countLine, data, items, displayTotal, params, 
   box.innerHTML = "";
   var facetKeys = FACET_DEFS.map(function (f) { return f.key; });
   var m = facetKeys.filter(function (k) { return !!params.get(k); }).length;
-  /* Truncation honesty (QA 2026-12-11): the fetch is capped at 200
+  /* Truncation honesty (QA 2026-12-11): one page fetches 200 rows
      while the API total for a common word now runs to hundreds or
      thousands (protection 423, moon 3,783). The line used to print
      the API total while the sections below summed to the 200 listed,
-     breaking the finish-pass rule that counts sum to what is shown
-     and promising results the page can never reach. When the set is
-     truncated the line names both numbers; the whole-set form is
-     unchanged. Paging the remainder in is a design decision, logged
-     in DECISIONS.md, not silently chosen here. */
+     breaking the finish-pass rule that counts sum to what is shown.
+     While pages remain unfetched the line names both numbers
+     ("200 of 423 results"); the caller pages the remainder in via
+     Show more (QA finding 1, Kyle approved 2026-12-12), and once
+     the whole set is listed the plain whole-set form returns. */
   var countText = displayTotal > items.length
     ? items.length + " of " + displayTotal + " results"
     : displayTotal + (displayTotal === 1 ? " result" : " results");

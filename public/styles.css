@@ -582,6 +582,10 @@ html[data-theme="dark"] .toast{ background:#f0ead8; color:#1d1a13; }
 .group-toggle .count-badge{ margin-left:0; }
 .group-chev{ color:var(--accent); font-size:.95rem; }
 .group-show-all{ margin-top:.35rem; }
+/* Search paging (2026-12-12): the Show more control sits centered
+   at the foot of the results, clear of the last section. */
+.search-more{ display:flex; justify-content:center; margin:.4rem 0 1.2rem; }
+.search-more .btn{ min-width:220px; }
 /* Volume wading (QA 2026-12-11): section headers on volume pages
    stick under the top bar while their section is read (same offset
    as the journal month heads), jump targets land clear of the bar,

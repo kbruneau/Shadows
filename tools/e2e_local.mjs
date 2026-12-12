@@ -80,7 +80,7 @@ let r = await call('/');
 check('GET / serves HTML', r.status === 200 && String(r.body).includes('Book of Shadows'));
 r = await call('/api/volumes');
 const total = (r.body.volumes || []).reduce((a, v) => a + (v.total ?? v.count ?? v.entry_count ?? 0), 0);
-check('GET /api/volumes = 18 volumes, 3664 entries', (r.body.volumes || []).length === 18 && total === 3664, `total=${total}`);
+check('GET /api/volumes = 19 volumes, 3876 entries', (r.body.volumes || []).length === 19 && total === 3876, `total=${total}`);
 r = await call('/api/volumes/2/entries?limit=3');
 check('volume 2 entries paginate', (r.body.entries || []).length === 3);
 r = await call('/api/search?q=protection');
@@ -96,6 +96,54 @@ r = await call('/api/entries/V18-SPR-004');
 check('entry Samigina loads with prev/next', r.status === 200 && JSON.stringify(r.body).includes('Samigina') && JSON.stringify(r.body).includes('prev'));
 r = await call('/api/entries/V16-WRK-001/graph');
 check('local graph returns nodes', r.status === 200 && JSON.stringify(r.body).length > 50);
+// --- Edition 1.3 export: section + corpus on every payload surface ---
+{
+  const amethystId = db.prepare("SELECT id FROM entries WHERE external_ref = 'V04-CRY-AMETHYST'").get()?.id;
+  check('Amethyst catalog row resolved from the export', !!amethystId);
+  r = await call(`/api/entries/${amethystId}`);
+  check(
+    'Amethyst entry carries its section and corpus core',
+    r.body.entry?.section === 'Quartz, Chalcedony, Agate & Jasper' && r.body.entry?.corpus === 'core',
+    JSON.stringify({ section: r.body.entry?.section, corpus: r.body.entry?.corpus }),
+  );
+  check('Amethyst entry has the full summary text', (r.body.entry?.summary || '').length > 100, `len=${(r.body.entry?.summary || '').length}`);
+  r = await call('/api/search?q=amethyst');
+  check(
+    'search amethyst returns her with a section',
+    (r.body.results || []).some((x) => x.id === amethystId && !!x.section && x.corpus === 'core'),
+    JSON.stringify(r.body.results || []).slice(0, 200),
+  );
+  const osRow = db.prepare('SELECT id FROM entries WHERE volume_number = 19 ORDER BY id LIMIT 1').get();
+  r = await call(`/api/entries/${osRow.id}`);
+  check(
+    'a Volume 19 entry reads corpus other_sources with a section',
+    r.body.entry?.corpus === 'other_sources' && !!r.body.entry?.section,
+    JSON.stringify({ corpus: r.body.entry?.corpus, section: r.body.entry?.section }),
+  );
+  const cross = db.prepare(
+    `SELECT e.source_entry_id AS sid FROM edges e
+       JOIN entries s ON s.id = e.source_entry_id
+       JOIN entries t ON t.id = e.target_entry_id
+      WHERE s.corpus != t.corpus LIMIT 1`,
+  ).get();
+  check('a real cross-corpus edge exists in the data', !!cross);
+  if (cross) {
+    r = await call(`/api/entries/${cross.sid}`);
+    const flat = Object.values(r.body.edges?.outgoing || {}).flat().concat(Object.values(r.body.edges?.incoming || {}).flat());
+    check(
+      'edge payloads carry the target corpus and section',
+      flat.length > 0 && flat.every((x) => 'corpus' in x && 'section' in x) &&
+        flat.some((x) => x.corpus !== r.body.entry?.corpus),
+      JSON.stringify(flat.slice(0, 2)),
+    );
+    r = await call(`/api/entries/${cross.sid}/graph`);
+    check(
+      'graph nodes carry corpus (incl. an other_sources node)',
+      (r.body.nodes || []).every((n) => 'corpus' in n) && (r.body.nodes || []).some((n) => n.corpus === 'other_sources'),
+      JSON.stringify((r.body.nodes || []).map((n) => n.corpus)),
+    );
+  }
+}
 // Hub rule (mobile graph spec): a degree>=20 node is never auto-expanded.
 {
   const hub = 'V1-FND-001';
@@ -247,7 +295,7 @@ check('scroll_fraction out of range rejected', r.status === 400);
 r = await call('/api/me/continue', { user: A });
 check('continue returns scroll_fraction', r.body.recently_read?.some((x) => x.id === 'V1-FND-001' && x.scroll_fraction === 0.42), JSON.stringify(r.body.recently_read || []).slice(0, 200));
 r = await call('/api/me/progress', { user: A });
-check('progress returns per-volume aggregates + global', Array.isArray(r.body.volumes) && r.body.volumes.length === 18 && typeof r.body.global?.percent_read === 'number', JSON.stringify(r.body.global || {}));
+check('progress returns per-volume aggregates + global', Array.isArray(r.body.volumes) && r.body.volumes.length === 19 && typeof r.body.global?.percent_read === 'number', JSON.stringify(r.body.global || {}));
 check('progress counts built entries as denominator', r.body.volumes.every((v) => v.built_entries <= v.total_entries && v.percent_read <= 100));
 r = await call(`/api/me/lenses/${lensId}`, { method: 'DELETE', user: A });
 check('A deletes own lens', r.status === 200 && r.body.deleted === true);

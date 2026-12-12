@@ -143,6 +143,8 @@ function entrySummary(row) {
     status: row.status,
     has_image: !!row.has_image,
     sort_order: row.sort_order,
+    section: row.section ?? null,
+    corpus: row.corpus || 'core',
   };
 }
 
@@ -265,7 +267,8 @@ async function getEntry(env, request, id) {
         .all(),
       env.DB.prepare(
         `SELECT g.relationship_type, g.context, g.qualifier,
-                t.id AS entry_id, t.name, t.summary, t.volume_number, t.status
+                t.id AS entry_id, t.name, t.summary, t.volume_number, t.status,
+                t.corpus AS target_corpus, t.section AS target_section
            FROM edges g
            JOIN entries t ON t.id = g.target_entry_id
           WHERE g.source_entry_id = ?
@@ -275,7 +278,8 @@ async function getEntry(env, request, id) {
         .all(),
       env.DB.prepare(
         `SELECT g.relationship_type, g.context, g.qualifier,
-                s.id AS entry_id, s.name, s.summary, s.volume_number, s.status
+                s.id AS entry_id, s.name, s.summary, s.volume_number, s.status,
+                s.corpus AS target_corpus, s.section AS target_section
            FROM edges g
            JOIN entries s ON s.id = g.source_entry_id
           WHERE g.target_entry_id = ?
@@ -338,6 +342,8 @@ async function getEntry(env, request, id) {
         summary: r.summary,
         volume_number: r.volume_number,
         status: r.status,
+        corpus: r.target_corpus || 'core',
+        section: r.target_section ?? null,
         context: r.context,
         qualifier: r.qualifier,
       });
@@ -701,7 +707,7 @@ async function facets(env) {
 
 async function entryGraph(env, url, id) {
   const center = await env.DB.prepare(
-    'SELECT id, name, summary, volume_number, status FROM entries WHERE id = ?',
+    'SELECT id, name, summary, volume_number, status, section, corpus FROM entries WHERE id = ?',
   )
     .bind(id)
     .first();
@@ -740,7 +746,9 @@ async function entryGraph(env, url, id) {
     const { results } = await env.DB.prepare(
       `SELECT g.source_entry_id, g.target_entry_id, g.relationship_type, g.context,
               s.name AS source_name, s.summary AS source_summary, s.volume_number AS source_volume, s.status AS source_status,
-              t.name AS target_name, t.summary AS target_summary, t.volume_number AS target_volume, t.status AS target_status
+              s.section AS source_section, s.corpus AS source_corpus,
+              t.name AS target_name, t.summary AS target_summary, t.volume_number AS target_volume, t.status AS target_status,
+              t.section AS target_section, t.corpus AS target_corpus
          FROM edges g
          JOIN entries s ON s.id = g.source_entry_id
          JOIN entries t ON t.id = g.target_entry_id
@@ -769,9 +777,9 @@ async function entryGraph(env, url, id) {
           context: r.context,
         });
       }
-      for (const [nid, name, summary, vol, status] of [
-        [r.source_entry_id, r.source_name, r.source_summary, r.source_volume, r.source_status],
-        [r.target_entry_id, r.target_name, r.target_summary, r.target_volume, r.target_status],
+      for (const [nid, name, summary, vol, status, section, corpus] of [
+        [r.source_entry_id, r.source_name, r.source_summary, r.source_volume, r.source_status, r.source_section, r.source_corpus],
+        [r.target_entry_id, r.target_name, r.target_summary, r.target_volume, r.target_status, r.target_section, r.target_corpus],
       ]) {
         if (nodes.has(nid)) continue;
         const reachedFrom = r.source_entry_id === nid ? r.target_entry_id : r.source_entry_id;
@@ -786,6 +794,8 @@ async function entryGraph(env, url, id) {
             summary,
             volume_number: vol,
             status,
+            section: section ?? null,
+            corpus: corpus || 'core',
           });
           nextFrontier.push(nid);
         } else {
@@ -808,10 +818,10 @@ async function entryGraph(env, url, id) {
   if (overflowIds.size) {
     const oDegrees = await degreeOf([...overflowIds]);
     const { results } = await env.DB.prepare(
-      `SELECT id, name FROM entries WHERE id IN (${[...overflowIds].map(() => '?').join(',')})`,
+      `SELECT id, name, section, corpus FROM entries WHERE id IN (${[...overflowIds].map(() => '?').join(',')})`,
     ).bind(...overflowIds).all();
     overflow = results
-      .map((r) => ({ id: r.id, name: r.name, degree: oDegrees.get(r.id) || 0 }))
+      .map((r) => ({ id: r.id, name: r.name, section: r.section ?? null, corpus: r.corpus || 'core', degree: oDegrees.get(r.id) || 0 }))
       .sort((a, b) => b.degree - a.degree)
       .slice(0, 20);
   }
